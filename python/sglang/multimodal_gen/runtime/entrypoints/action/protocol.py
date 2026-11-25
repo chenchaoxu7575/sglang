@@ -457,6 +457,17 @@ async def infer_action(
     return response.output[0]
 
 
+def _to_builtin(value: Any) -> Any:
+    """Recursively convert numpy values (also inside dicts/lists) for JSON."""
+    if isinstance(value, (np.ndarray, np.generic)):
+        return value.tolist()
+    if isinstance(value, dict):
+        return {key: _to_builtin(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_to_builtin(item) for item in value]
+    return value
+
+
 def action_generation_response(
     output: dict[str, Any],
     server_args: ServerArgs,
@@ -501,8 +512,8 @@ def action_generation_response(
         }
         for name, values in extras.items():
             value = values[input_index]
-            if isinstance(value, (np.ndarray, np.generic)) and not preserve_numpy:
-                value = value.tolist()
+            if not preserve_numpy:
+                value = _to_builtin(value)
             record[name] = value
         data.append(record)
 

@@ -18,13 +18,16 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import msgspec
 import torch
+from torch import nn
 
 from sglang.multimodal_gen.runtime.models.vlas.gr00t_n15_core import (
+    _KEY_PREFIXES,
     GR00TN15ArchConfig,
     GR00TN15CoreModel,
     build_core_model,
@@ -156,12 +159,39 @@ def resolve_tokenizer_path(model_path: str | Path, explicit: str | None) -> str:
     return QWEN3_TOKENIZER_ID
 
 
-class GR00TN15PolicyModel:
-    """Runtime wrapper; owns the core network and the sampling loop."""
+VALUE_HEAD_PREFIX = "action_head.value_head."
+
+
+def checkpoint_param_names_mapping(prefix: str) -> dict[str, str]:
+    """Regex map from GR00T checkpoint keys to `prefix` + core parameter names.
+
+    Same table as `map_checkpoint_key`; keys it skips (SigLIP pooling head,
+    lm_head) match no pattern.
+    """
+    skipped = [src for src, dst in _KEY_PREFIXES if dst is None]
+    mapping = {}
+    for src, dst in _KEY_PREFIXES:
+        if dst is None:
+            continue
+        nested = [re.escape(s[len(src) :]) for s in skipped if s.startswith(src)]
+        guard = f"(?!{'|'.join(nested)})" if nested else ""
+        mapping[rf"^{re.escape(src)}{guard}(.*)$"] = rf"{prefix}{dst}\1"
+    return mapping
+
+
+class GR00TN15PolicyModel(nn.Module):
+    """Runtime wrapper; owns the core network and the sampling loop.
+
+    Live parameters are `core.<name>`. `param_names_mapping` lets SGLang's
+    weight-update path take GR00T checkpoint keys (what an RL actor holds).
+    """
+
+    param_names_mapping = checkpoint_param_names_mapping("core.")
 
     def __init__(
         self, core: GR00TN15CoreModel, *, model_path: str, device: torch.device
     ):
+        super().__init__()
         self.core = core
         self.cfg = core.cfg
         self.model_path = model_path
@@ -176,8 +206,14 @@ class GR00TN15PolicyModel:
         device: torch.device,
         dtype: torch.dtype = torch.bfloat16,
         value_head_path: str | Path | None = None,
+        with_value_head: bool = False,
     ) -> GR00TN15PolicyModel:
-        """Load from a local checkpoint dir (config.json + *.safetensors)."""
+        """Load from a local checkpoint dir (config.json + *.safetensors).
+
+        The value head comes from `value_head_path` or the checkpoint. With
+        `with_value_head` and neither source it is allocated zero-filled, for
+        a trainer to push through the weight-update API.
+        """
         local_path = Path(local_path)
         with open(local_path / "config.json", encoding="utf-8") as f:
             arch = GR00TN15ArchConfig.from_checkpoint_config(json.load(f))
@@ -185,11 +221,24 @@ class GR00TN15PolicyModel:
         if not files:
             raise FileNotFoundError(f"No *.safetensors under {local_path}")
         extra = [Path(value_head_path)] if value_head_path is not None else []
-        with_value_head = bool(extra) or checkpoint_has_value_head(files)
+        has_value_weights = bool(extra) or checkpoint_has_value_head(files)
         core = build_core_model(
-            arch, device=device, dtype=dtype, with_value_head=with_value_head
+            arch,
+            device=device,
+            dtype=dtype,
+            with_value_head=with_value_head or has_value_weights,
         )
-        load_core_weights(core, [*files, *extra])
+        missing = load_core_weights(core, [*files, *extra], strict=False)
+        if not has_value_weights:
+            unloaded = [n for n in missing if n.startswith(VALUE_HEAD_PREFIX)]
+            with torch.no_grad():
+                for name in unloaded:
+                    core.get_parameter(name).zero_()
+            missing = [n for n in missing if n not in unloaded]
+        if missing:
+            raise ValueError(
+                f"GR00T N1.5 checkpoint is missing {len(missing)} tensors: {missing[:8]}"
+            )
         return cls(core, model_path=str(local_path), device=device)
 
     @classmethod
@@ -211,6 +260,7 @@ class GR00TN15PolicyModel:
             device=torch.device(current_platform.device_type),
             dtype=config.torch_dtype(),
             value_head_path=config.value_head_path,
+            with_value_head=config.with_value_head,
         )
 
     @torch.no_grad()
@@ -321,6 +371,7 @@ class GR00TN15PolicyModel:
 
 
 __all__ = [
+    "checkpoint_param_names_mapping",
     "GR00TN15ActionResult",
     "GR00TN15Context",
     "GR00TN15PolicyModel",

@@ -26,6 +26,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.gr00t_n15_preprocess import (
     GR00TN15ActionDecoder,
+    GR00TN15Observation,
     libero_env_action,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.vla import (
@@ -64,6 +65,10 @@ class GR00TN15PrefixStage(PipelineStage):
 
 
 class GR00TN15DenoiseStage(PipelineStage):
+    # RL rollout contract: SDE steps, chains, per-element log-probs, value and
+    # model inputs per request, and an updatable `policy_model` module.
+    supports_action_rollout = True
+
     def __init__(self, policy_model: GR00TN15PolicyModel):
         super().__init__()
         self.policy_model = policy_model
@@ -111,6 +116,35 @@ def _to_output(array: torch.Tensor | np.ndarray, output_format: str) -> Any:
     return array if output_format == "numpy" else array.tolist()
 
 
+def model_inputs_per_input(
+    observation: GR00TN15Observation, output_format: str
+) -> list[dict[str, Any]]:
+    """Per input, the preprocessed tensors in their dtype; images are [cameras, 3, H, W]."""
+    batch = observation.batch_size
+    pixels = observation.pixel_values
+    fields = {
+        "pixel_values": pixels.reshape(
+            batch, observation.num_cameras, *pixels.shape[1:]
+        ),
+        "input_ids": observation.input_ids,
+        "attention_mask": observation.attention_mask,
+        "state": observation.state,
+        "state_mask": observation.state_mask,
+        "embodiment_id": observation.embodiment_id,
+    }
+    arrays = {
+        name: np.ascontiguousarray(value.detach().cpu().numpy())
+        for name, value in fields.items()
+    }
+    return [
+        {
+            name: (array[i] if output_format == "numpy" else array[i].tolist())
+            for name, array in arrays.items()
+        }
+        for i in range(batch)
+    ]
+
+
 class GR00TN15PostprocessStage(PipelineStage):
     def __init__(self, decoder: GR00TN15ActionDecoder, *, embodiment_tag: str):
         super().__init__()
@@ -154,6 +188,10 @@ class GR00TN15PostprocessStage(PipelineStage):
             extras["log_probs"] = _to_output(result.log_probs, output_format)
         if options.get("return_value"):
             extras["value"] = _to_output(result.value, output_format)
+        if options.get("return_model_inputs"):
+            extras["model_inputs"] = model_inputs_per_input(
+                vla_state(batch)["observation_batch"], output_format
+            )
         return vla_output_batch(
             batch,
             _to_output(actions, output_format),

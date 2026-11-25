@@ -51,6 +51,9 @@ class GR00TN15PipelineConfig(PipelineConfig):
     tokenizer_path: str | None = None
     # RLinf critic head weights when the checkpoint has none.
     value_head_path: str | None = None
+    # Allocate the critic head even without weights (zero-filled) so an RL
+    # trainer can push it through the weight-update API.
+    with_value_head: bool = False
     materialize_dtype: str = "bf16"
 
     def __post_init__(self) -> None:

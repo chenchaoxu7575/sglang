@@ -622,3 +622,115 @@ def test_noise_seed_controls_server_side_noise():
     assert np.array_equal(run(noise_seed=3), run(noise_seed=3))
     assert not np.array_equal(run(noise_seed=3), run(noise_seed=4))
     assert not np.array_equal(run(), run())
+
+
+# ===== RL rollout: weight updates, value head allocation, model inputs =====
+
+
+def test_param_names_mapping_routes_checkpoint_keys_to_live_parameters():
+    from sglang.multimodal_gen.runtime.loader.utils import get_param_names_mapping
+
+    policy = _tiny_policy()
+    live = dict(policy.named_parameters())
+    mapper = get_param_names_mapping(policy.param_names_mapping)
+    mapped = {mapper(key)[0] for key in _to_checkpoint(policy.core)}
+    assert mapped == set(live)
+    for skipped in (
+        "backbone.eagle_model.vision_model.vision_model.head.probe",
+        "backbone.eagle_model.language_model.lm_head.weight",
+    ):
+        assert mapper(skipped)[0] not in live
+
+
+def test_weights_updater_takes_checkpoint_names():
+    from sglang.multimodal_gen.runtime.post_training.weights_updater import (
+        WeightsUpdater,
+    )
+
+    policy = _tiny_policy()
+    source = _random_model(seed=5)
+    pipeline = SimpleNamespace(modules={"policy_model": policy})
+    ok, message = WeightsUpdater(pipeline).update_weights_from_tensor(
+        list(_to_checkpoint(source).items()), target_modules=["policy_model"]
+    )
+    assert ok, message
+    for name, tensor in source.state_dict().items():
+        assert torch.equal(policy.core.state_dict()[name], tensor), name
+
+
+def test_value_head_is_zero_allocated_only_on_request(tmp_path, monkeypatch):
+    from sglang.multimodal_gen.runtime.models.vlas import gr00t_n15_policy
+
+    ckpt = {
+        k: v
+        for k, v in _to_checkpoint(_random_model()).items()
+        if not k.startswith("action_head.value_head.")
+    }
+    save_file(ckpt, str(tmp_path / "model.safetensors"))
+    (tmp_path / "config.json").write_text("{}")
+    monkeypatch.setattr(
+        gr00t_n15_policy.GR00TN15ArchConfig,
+        "from_checkpoint_config",
+        classmethod(lambda cls, payload: TINY),
+    )
+    load = lambda **kw: GR00TN15PolicyModel.load(  # noqa: E731
+        tmp_path, device=torch.device("cpu"), dtype=torch.float32, **kw
+    )
+    assert load().core.action_head.value_head is None
+    head = load(with_value_head=True).core.action_head.value_head
+    assert all(torch.count_nonzero(p) == 0 for p in head.parameters())
+    del ckpt["action_head.vlln.weight"]
+    save_file(ckpt, str(tmp_path / "model.safetensors"))
+    with pytest.raises(ValueError, match="missing"):
+        load(with_value_head=True)
+
+
+def test_model_inputs_replay_the_sample():
+    policy = _tiny_policy()
+    obs = _observation(batch=3)
+    first = _run_stages(
+        policy,
+        obs,
+        action_space="normalized",
+        sde_steps=[1],
+        return_chains=True,
+        return_log_probs=True,
+        return_value=True,
+        return_model_inputs=True,
+    )
+    inputs = first["extras"]["model_inputs"]
+    assert len(inputs) == 3
+    assert inputs[1]["pixel_values"].shape == (1, 3, 28, 28)
+    assert inputs[1]["state_mask"].dtype == np.bool_
+    stacked = {name: np.stack([item[name] for item in inputs]) for name in inputs[0]}
+    stacked["pixel_values"] = stacked["pixel_values"].reshape(-1, 3, 28, 28)
+    for name, value in stacked.items():
+        assert np.array_equal(value, getattr(obs, name).numpy()), name
+    replay = GR00TN15Observation(
+        **{
+            **{f: getattr(obs, f) for f in GR00TN15Observation.__struct_fields__},
+            **{name: torch.from_numpy(value) for name, value in stacked.items()},
+        }
+    )
+    again = _run_stages(policy, replay, action_space="normalized")
+    assert np.array_equal(
+        again["actions"],
+        _run_stages(policy, obs, action_space="normalized")["actions"],
+    )
+    response = action_generation_response(first, _server_args())
+    record = response["data"][2]["model_inputs"]
+    assert record["input_ids"] == obs.input_ids[2].tolist()
+    assert record["state_mask"][0][0] is True
+    packed = unpack_msgpack(
+        pack_msgpack(
+            action_generation_response(first, _server_args(), preserve_numpy=True)
+        )
+    )
+    assert np.array_equal(
+        packed["data"][0]["model_inputs"]["pixel_values"],
+        inputs[0]["pixel_values"],
+    )
+
+
+def test_denoise_stage_advertises_action_rollout():
+    assert GR00TN15DenoiseStage.supports_action_rollout is True

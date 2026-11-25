@@ -44,6 +44,7 @@ class GR00TN15SamplingParams(ActionSamplingParams):
         "return_chains",
         "return_log_probs",
         "return_value",
+        "return_model_inputs",
     )
 
     num_inference_steps: int = 4
@@ -81,6 +82,9 @@ class GR00TN15SamplingParams(ActionSamplingParams):
     return_chains: bool = False
     return_log_probs: bool = False
     return_value: bool = False
+    # Per input, the preprocessed tensors (PREPROCESSED_FIELDS + normalized
+    # `state`) the model ran on; posting them back replays the same sample.
+    return_model_inputs: bool = False
 
     def build_request_extra(self) -> dict[str, Any]:
         extra = super().build_request_extra()
@@ -118,6 +122,7 @@ class GR00TN15SamplingParams(ActionSamplingParams):
                 "return_chains": self.return_chains,
                 "return_log_probs": self.return_log_probs,
                 "return_value": self.return_value,
+                "return_model_inputs": self.return_model_inputs,
             },
         }
         return extra
