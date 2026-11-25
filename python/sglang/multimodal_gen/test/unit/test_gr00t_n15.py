@@ -272,3 +272,331 @@ def test_prompt_layout_and_pixels():
     assert out.shape == (3, 3, 224, 224) and out.dtype == torch.uint8
     pixels = eagle_pixel_values(out)
     assert float(pixels.min()) >= -1.0 and float(pixels.max()) <= 1.0
+
+
+# ===== Pipeline / HTTP contract (M2) =====
+
+from types import SimpleNamespace  # noqa: E402
+
+import numpy as np  # noqa: E402
+
+from sglang.multimodal_gen.configs.pipeline_configs.gr00t_n15 import (  # noqa: E402
+    GR00TN15PipelineConfig,
+)
+from sglang.multimodal_gen.configs.sample.gr00t_n15 import (  # noqa: E402
+    GR00TN15SamplingParams,
+)
+from sglang.multimodal_gen.registry import (  # noqa: E402
+    get_non_diffusers_pipeline_name,
+)
+from sglang.multimodal_gen.runtime.entrypoints.action.protocol import (  # noqa: E402
+    action_generation_response,
+    action_metadata,
+    build_action_sampling_params,
+    pack_msgpack,
+    unpack_msgpack,
+)
+from sglang.multimodal_gen.runtime.entrypoints.utils import (  # noqa: E402
+    prepare_request,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.gr00t_n15 import (  # noqa: E402
+    GR00TN15DenoiseStage,
+    GR00TN15PostprocessStage,
+    GR00TN15PrefixStage,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.gr00t_n15_preprocess import (  # noqa: E402
+    GR00TN15ActionDecoder,
+    GR00TN15Preprocessor,
+    GR00TN15ProcessorConfig,
+    NormalizationStats,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.vla import (  # noqa: E402
+    VLAObservationPreprocessStage,
+)
+
+
+def _tiny_pipeline_config(**kwargs) -> GR00TN15PipelineConfig:
+    return GR00TN15PipelineConfig(
+        action_horizon=TINY.action_horizon, action_dim=TINY.action_dim, **kwargs
+    )
+
+
+def _server_args(config: GR00TN15PipelineConfig | None = None) -> SimpleNamespace:
+    return SimpleNamespace(
+        model_id=None,
+        model_path="nvidia/GR00T-N1.5-3B",
+        served_model_name="gr00t-n15",
+        output_path=None,
+        comfyui_mode=False,
+        num_gpus=1,
+        enable_trace=False,
+        attention_backend_config=SimpleNamespace(VSA_sparsity=0.0),
+        pipeline_config=config or _tiny_pipeline_config(),
+    )
+
+
+def _json_tensor(array: np.ndarray) -> dict:
+    return {
+        "values": array.reshape(-1).tolist(),
+        "dtype": str(array.dtype),
+        "shape": list(array.shape),
+    }
+
+
+def _raw_payload(batch: int, *, encode) -> dict:
+    gen = np.random.default_rng(0)
+    frames = lambda: gen.integers(
+        0, 256, (batch, 8, 8, 3), dtype=np.uint8
+    )  # noqa: E731
+    return {
+        "request_id": "req-1",
+        "input": {
+            "task": [f"task {i}" for i in range(batch)],
+            "observation": {
+                "images": {"image": encode(frames()), "wrist_image": encode(frames())},
+                "state": encode(gen.standard_normal((batch, 7)).astype(np.float32)),
+                "step_noise": encode(
+                    gen.standard_normal(
+                        (batch, 4, TINY.action_horizon, TINY.action_dim)
+                    ).astype(np.float32)
+                ),
+            },
+            "noise": encode(
+                gen.standard_normal(
+                    (batch, TINY.action_horizon, TINY.action_dim)
+                ).astype(np.float32)
+            ),
+        },
+        "parameters": {"action_space": "env", "action_chunk": 2, "sde_steps": [1]},
+    }
+
+
+@pytest.mark.parametrize("transport", ["json", "msgpack"])
+def test_request_parsing_decodes_tensors_and_model_fields(transport):
+    if transport == "json":
+        payload = _raw_payload(3, encode=_json_tensor)
+    else:
+        payload = unpack_msgpack(pack_msgpack(_raw_payload(3, encode=lambda a: a)))
+    sp = build_action_sampling_params(payload, _server_args())
+    assert isinstance(sp, GR00TN15SamplingParams)
+    assert sp.prompt == ["task 0", "task 1", "task 2"]
+    assert sp.images["image"].shape == (3, 8, 8, 3)
+    assert sp.images["image"].dtype == np.uint8
+    assert sp.step_noise.shape == (3, 4, TINY.action_horizon, TINY.action_dim)
+    assert (sp.action_space, sp.action_chunk, sp.sde_steps) == ("env", 2, [1])
+    extra = sp.build_request_extra()["vla"]
+    assert set(extra["observation"]) >= {"images", "state", "noise", "step_noise"}
+    assert extra["options"]["sde"] == {
+        "noise_method": "flow_sde",
+        "noise_level": 0.5,
+        "sde_steps": (1,),
+    }
+
+
+def test_request_fields_are_a_whitelist():
+    payload = {
+        "input": {"task": "t", "observation": {"images": {}}},
+        "parameters": {"output_path": "/tmp/x", "save_output": True, "seed": 7},
+    }
+    sp = build_action_sampling_params(payload, _server_args())
+    assert sp.output_path is None and sp.save_output is False and sp.seed == 42
+
+
+def test_preprocessed_tensors_decode_from_json():
+    ids = np.arange(12, dtype=np.int64).reshape(2, 6)
+    payload = {
+        "input": {
+            "observation": {
+                "pixel_values": _json_tensor(np.zeros((4, 3, 2, 2), np.float32)),
+                "input_ids": _json_tensor(ids),
+                "attention_mask": _json_tensor(np.ones_like(ids)),
+                "state": _json_tensor(np.zeros((2, 1, 8), np.float32)),
+                "state_mask": _json_tensor(np.ones((2, 1, 8), np.bool_)),
+                "embodiment_id": _json_tensor(np.array([2, 2], np.int64)),
+            }
+        }
+    }
+    sp = build_action_sampling_params(payload, _server_args())
+    assert np.array_equal(sp.input_ids, ids)
+    assert sp.state_mask.dtype == np.bool_ and sp.embodiment_id.tolist() == [2, 2]
+    observation = sp.build_request_extra()["vla"]["observation"]
+    assert observation["pixel_values"].shape == (4, 3, 2, 2)
+
+
+@pytest.mark.parametrize(
+    "parameters, message",
+    [
+        ({"action_space": "joint"}, "action_space"),
+        ({"action_chunk": 99}, "action_chunk"),
+        ({"embodiment_tag": "gr1"}, "embodiment"),
+        ({"action_horizon": 50}, "fixed by the checkpoint"),
+        ({"sde_steps": [4]}, "sde_steps"),
+    ],
+)
+def test_request_validation(parameters, message):
+    payload = {"input": {"task": "t"}, "parameters": parameters}
+    with pytest.raises(ValueError, match=message):
+        build_action_sampling_params(payload, _server_args())
+
+
+def test_pipeline_config_contract():
+    config = GR00TN15PipelineConfig()
+    assert config.supports_dynamic_batching() is False
+    assert config.supports_native_grouped_requests() is False
+    assert config.image_keys == ("image", "wrist_image")
+    assert config.processor_config().state_bf16_roundtrip is True
+    with pytest.raises(ValueError, match="numerics_profile"):
+        GR00TN15PipelineConfig(numerics_profile="official")
+
+
+def test_registry_patterns_do_not_collide():
+    assert get_non_diffusers_pipeline_name("nvidia/GR00T-N1.5-3B") == "GR00TN15Pipeline"
+    assert (
+        get_non_diffusers_pipeline_name(
+            "/hub/models--RLinf--RLinf-Gr00t-SFT-Spatial/snapshots/abc"
+        )
+        == "GR00TN15Pipeline"
+    )
+    assert get_non_diffusers_pipeline_name("lerobot/pi05_base") == "Pi05Pipeline"
+    assert get_non_diffusers_pipeline_name("/ckpt/gr00t_n16_gr1") is None
+
+
+def test_metadata_is_model_specific():
+    meta = action_metadata(_server_args(GR00TN15PipelineConfig()))
+    assert meta["policy_family"] == "gr00t_n15"
+    assert meta["input"]["image_keys"] == ["image", "wrist_image"]
+    assert meta["output"]["action_horizon"] == 16
+    assert meta["output"]["action_spaces"] == ["normalized", "raw", "env"]
+    assert meta["runtime"]["numerics_profile"] == "rlinf"
+    assert meta["capabilities"]["cross_request_batching"] is False
+
+
+# --- Stage chain on the tiny CPU model ---
+
+
+def _tiny_preprocessor() -> GR00TN15Preprocessor:
+    # Pre-processed bypass only; raw preprocessing needs the real tokenizer.
+    pre = GR00TN15Preprocessor.__new__(GR00TN15Preprocessor)
+    pre.config = GR00TN15ProcessorConfig(
+        action_horizon=TINY.action_horizon, action_dim=TINY.action_dim
+    )
+    pre.embodiment_id = 2
+    return pre
+
+
+def _tiny_decoder() -> GR00TN15ActionDecoder:
+    # Three raw action dims (last one is the gripper), min-max to [0, 2].
+    return GR00TN15ActionDecoder(
+        NormalizationStats(
+            keys=("arm", "gripper"),
+            dims=(2, 1),
+            modes=("min_max", "min_max"),
+            stats={
+                "arm": {"min": torch.zeros(2), "max": torch.full((2,), 2.0)},
+                "gripper": {"min": torch.zeros(1), "max": torch.ones(1)},
+            },
+        )
+    )
+
+
+def _run_stages(policy, observation: GR00TN15Observation, **parameters) -> dict:
+    tensors = {
+        name: getattr(observation, name).numpy()
+        for name in (
+            "pixel_values",
+            "input_ids",
+            "attention_mask",
+            "state",
+            "state_mask",
+            "embodiment_id",
+        )
+    }
+    if observation.noise is not None:
+        tensors["noise"] = observation.noise.numpy()
+    payload = {
+        "request_id": "r",
+        "input": {"observation": tensors},
+        "parameters": parameters,
+        "runtime": {"output_format": "numpy"},
+    }
+    server_args = _server_args()
+    req = prepare_request(
+        server_args, build_action_sampling_params(payload, server_args)
+    )
+    stages = [
+        VLAObservationPreprocessStage(_tiny_preprocessor()),
+        GR00TN15PrefixStage(policy),
+        GR00TN15DenoiseStage(policy),
+        GR00TN15PostprocessStage(_tiny_decoder(), embodiment_tag="libero_franka"),
+    ]
+    for stage in stages:
+        req = stage.forward(req, server_args)
+    return req.output[0]
+
+
+def _tiny_policy() -> GR00TN15PolicyModel:
+    return GR00TN15PolicyModel(
+        _random_model(), model_path="", device=torch.device("cpu")
+    )
+
+
+def test_stage_chain_matches_policy_and_keeps_input_order():
+    policy = _tiny_policy()
+    obs = _observation(batch=3)
+    output = _run_stages(policy, obs, action_space="normalized")
+    expected = policy.sample_actions(policy.encode_prefix(obs), noise=obs.noise).actions
+    assert output["actions"].shape == (3, TINY.action_horizon, TINY.action_dim)
+    assert np.array_equal(output["actions"], expected.numpy())
+    response = action_generation_response(output, _server_args(), preserve_numpy=True)
+    assert [d["input_index"] for d in response["data"]] == [0, 1, 2]
+    for i, record in enumerate(response["data"]):
+        assert np.array_equal(record["action"]["values"], expected[i].numpy())
+    assert response["usage"]["batch_size"] == 3
+
+
+def test_action_spaces_chunk_and_extras():
+    policy = _tiny_policy()
+    obs = _observation(batch=2)
+    normalized = _run_stages(policy, obs, action_space="normalized")["actions"]
+    raw = _run_stages(policy, obs, action_space="raw", action_chunk=3)["actions"]
+    torch.testing.assert_close(
+        torch.from_numpy(raw),
+        (torch.from_numpy(normalized[:, :3, :3]) + 1) * torch.tensor([1.0, 1.0, 0.5]),
+    )
+    env = _run_stages(
+        policy,
+        obs,
+        action_space="env",
+        action_chunk=2,
+        return_chains=True,
+        return_log_probs=True,
+        return_value=True,
+    )
+    assert env["actions"].shape == (2, 2, 3)
+    assert set(np.unique(env["actions"][..., -1])) <= {-1.0, 0.0, 1.0}
+    assert env["extras"]["chains"].shape == (2, 5, TINY.action_horizon, TINY.action_dim)
+    assert env["extras"]["value"].shape == (2,)
+    response = action_generation_response(env, _server_args())
+    assert len(response["data"][1]["chains"]) == 5
+    assert isinstance(response["data"][1]["value"], float)
+
+
+def test_noise_seed_controls_server_side_noise():
+    policy = _tiny_policy()
+    obs = GR00TN15Observation(
+        **{
+            **{
+                f: getattr(_observation(batch=2), f)
+                for f in GR00TN15Observation.__struct_fields__
+            },
+            "noise": None,
+        }
+    )
+    run = lambda **kw: _run_stages(
+        policy, obs, action_space="normalized", **kw
+    )[  # noqa: E731
+        "actions"
+    ]
+    assert np.array_equal(run(noise_seed=3), run(noise_seed=3))
+    assert not np.array_equal(run(noise_seed=3), run(noise_seed=4))
+    assert not np.array_equal(run(), run())
