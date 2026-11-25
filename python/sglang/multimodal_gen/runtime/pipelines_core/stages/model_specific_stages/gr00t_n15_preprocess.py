@@ -270,7 +270,8 @@ def load_eagle_tokenizer(path_or_id: str | Path):
     """Eagle 2.5 tokenizer from an Eagle dir or a plain Qwen3 tokenizer (tokens added)."""
     from transformers import AutoTokenizer
 
-    tokenizer = AutoTokenizer.from_pretrained(str(path_or_id))
+    # A stock Qwen2Tokenizer; the Eagle dir's auto_map remote code is never needed.
+    tokenizer = AutoTokenizer.from_pretrained(str(path_or_id), trust_remote_code=False)
     vocab = tokenizer.get_vocab()
     missing = [tok for tok in EAGLE_EXTRA_TOKENS if tok not in vocab]
     if missing:
