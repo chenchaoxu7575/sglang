@@ -1,0 +1,474 @@
+# SPDX-License-Identifier: Apache-2.0
+# Pre/post-processing adapted from NVIDIA Isaac-GR00T (gr00t/model/transforms.py,
+# gr00t/data/transform/state_action.py, Apache-2.0) and RLinf's batched device
+# Eagle transform (rlinf/models/embodiment/gr00t, Apache-2.0).
+"""Server-side GR00T N1.5 observation processing and action decoding.
+
+Raw path: uint8 camera frames, task string and raw state in; Eagle pixels,
+chat-template tokens padded to a fixed length, and min-max normalized state
+out. Pre-processed path: the request already carries model inputs.
+
+Depends on torch, torchvision, numpy and a transformers tokenizer only.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Sequence
+
+import msgspec
+import numpy as np
+import torch
+import torchvision.transforms.functional as TVF
+
+# Eagle 2.5 processor constants (processor_config.json / config.json).
+IMG_CONTEXT_TOKEN = "<IMG_CONTEXT>"
+IMG_START_TOKEN = "<img>"
+IMG_END_TOKEN = "</img>"
+SYSTEM_PROMPT = "You are a helpful assistant."
+
+# Projector index per embodiment tag, as RLinf N1.5 checkpoints were trained.
+EMBODIMENT_TAG_TO_ID: dict[str, int] = {
+    "new_embodiment": 31,
+    "libero_franka": 31,
+    "isaaclab_franka": 31,
+    "maniskill_widowx": 30,
+    "libero_panda": 2,
+    "robocasa_panda_omron": 13,
+    "oxe_droid": 17,
+    "agibot_genie1": 26,
+    "gr1": 24,
+}
+
+
+class EmbodimentLayout(msgspec.Struct, frozen=True):
+    """Concat order and normalization of one embodiment's state/action keys.
+
+    Not stored in the checkpoint (metadata.json keys are alphabetical); this is
+    the training data config's `state_concat_order` / `action_concat_order`.
+    """
+
+    video_keys: tuple[str, ...]
+    state_keys: tuple[str, ...]
+    action_keys: tuple[str, ...]
+    state_modes: tuple[str, ...]
+    action_modes: tuple[str, ...]
+
+
+_FRANKA_STATE = ("x", "y", "z", "roll", "pitch", "yaw", "gripper")
+_FRANKA_LAYOUT = EmbodimentLayout(
+    video_keys=("image", "wrist_image"),
+    state_keys=_FRANKA_STATE,
+    action_keys=_FRANKA_STATE,
+    state_modes=("min_max",) * 7,
+    action_modes=("min_max",) * 7,
+)
+
+# RLinf LiberoFrankaDataConfig (default action_norm="min_max").
+EMBODIMENT_LAYOUTS: dict[str, EmbodimentLayout] = {
+    "libero_franka": _FRANKA_LAYOUT,
+    "isaaclab_franka": _FRANKA_LAYOUT,
+}
+
+
+class GR00TN15ProcessorConfig(msgspec.Struct, frozen=True, kw_only=True):
+    embodiment_tag: str = "libero_franka"
+    # RLinf rl_head_config.padding_value: tokens are right-padded to this length.
+    max_seq_len: int = 570
+    crop_scale: float = 0.95
+    image_size: int = 224
+    tokens_per_image: int = 256
+    max_state_dim: int = 64
+    action_horizon: int = 16
+    action_dim: int = 32
+    num_inference_steps: int = 4
+    # RLinf rounds env state through bf16 before normalizing to match training.
+    state_bf16_roundtrip: bool = True
+
+
+class GR00TN15Observation(msgspec.Struct, frozen=True, kw_only=True):
+    """Model-ready batch. pixel_values are sample-major: [B * num_cameras, 3, H, W]."""
+
+    prompt: list[str]
+    pixel_values: torch.Tensor
+    input_ids: torch.Tensor
+    attention_mask: torch.Tensor
+    state: torch.Tensor
+    state_mask: torch.Tensor
+    embodiment_id: torch.Tensor
+    noise: torch.Tensor | None
+    step_noise: torch.Tensor | None
+    batch_size: int
+    num_cameras: int
+
+
+class NormalizationStats(msgspec.Struct, frozen=True):
+    """Per-key statistics (float32 tensors) for one modality."""
+
+    keys: tuple[str, ...]
+    dims: tuple[int, ...]
+    modes: tuple[str, ...]
+    stats: dict[str, dict[str, torch.Tensor]]
+
+
+def _modality_stats(
+    metadata: dict, modality: str, keys: Sequence[str], modes: Sequence[str]
+) -> NormalizationStats:
+    shapes = metadata["modalities"][modality]
+    stats = metadata["statistics"][modality]
+    return NormalizationStats(
+        keys=tuple(keys),
+        dims=tuple(int(shapes[key]["shape"][0]) for key in keys),
+        modes=tuple(modes),
+        stats={
+            key: {name: torch.tensor(value) for name, value in stats[key].items()}
+            for key in keys
+        },
+    )
+
+
+def load_embodiment_stats(
+    model_path: str | Path, embodiment_tag: str
+) -> tuple[EmbodimentLayout, NormalizationStats, NormalizationStats]:
+    """Read `experiment_cfg/metadata.json` for `embodiment_tag`."""
+    if embodiment_tag not in EMBODIMENT_LAYOUTS:
+        raise ValueError(
+            f"No GR00T N1.5 key layout for embodiment {embodiment_tag!r}; "
+            f"known: {sorted(EMBODIMENT_LAYOUTS)}"
+        )
+    path = Path(model_path) / "experiment_cfg" / "metadata.json"
+    with open(path, encoding="utf-8") as f:
+        payload = json.load(f)
+    if embodiment_tag not in payload:
+        raise ValueError(f"{path} has no entry for embodiment {embodiment_tag!r}")
+    metadata = payload[embodiment_tag]
+    layout = EMBODIMENT_LAYOUTS[embodiment_tag]
+    return (
+        layout,
+        _modality_stats(metadata, "state", layout.state_keys, layout.state_modes),
+        _modality_stats(metadata, "action", layout.action_keys, layout.action_modes),
+    )
+
+
+def normalize(x: torch.Tensor, mode: str, stats: dict[str, torch.Tensor]) -> torch.Tensor:
+    """gr00t `Normalizer.forward`, same op order and dtype handling."""
+    if mode == "min_max":
+        low, high = stats["min"].to(x.dtype), stats["max"].to(x.dtype)
+        mask = low != high
+        out = torch.zeros_like(x)
+        out[..., mask] = (x[..., mask] - low[..., mask]) / (high[..., mask] - low[..., mask])
+        out[..., mask] = 2 * out[..., mask] - 1
+        return out
+    if mode == "q99":
+        low, high = stats["q01"].to(x.dtype), stats["q99"].to(x.dtype)
+        mask = low != high
+        out = torch.zeros_like(x)
+        out[..., mask] = (x[..., mask] - low[..., mask]) / (high[..., mask] - low[..., mask])
+        out[..., mask] = 2 * out[..., mask] - 1
+        out[..., ~mask] = x[..., ~mask]
+        return torch.clamp(out, -1, 1)
+    if mode == "mean_std":
+        mean, std = stats["mean"].to(x.dtype), stats["std"].to(x.dtype)
+        mask = std != 0
+        out = torch.zeros_like(x)
+        out[..., mask] = (x[..., mask] - mean[..., mask]) / std[..., mask]
+        out[..., ~mask] = x[..., ~mask]
+        return out
+    if mode == "binary":
+        return (x > 0.5).to(x.dtype)
+    raise ValueError(f"Unsupported normalization mode {mode!r}")
+
+
+def unnormalize(x: torch.Tensor, mode: str, stats: dict[str, torch.Tensor]) -> torch.Tensor:
+    """gr00t `Normalizer.inverse`."""
+    if mode == "min_max":
+        low, high = stats["min"].to(x.dtype), stats["max"].to(x.dtype)
+        return (x + 1) / 2 * (high - low) + low
+    if mode == "q99":
+        low, high = stats["q01"].to(x.dtype), stats["q99"].to(x.dtype)
+        return (x + 1) / 2 * (high - low) + low
+    if mode == "mean_std":
+        return x * stats["std"].to(x.dtype) + stats["mean"].to(x.dtype)
+    if mode == "binary":
+        return (x > 0.5).to(x.dtype)
+    raise ValueError(f"Unsupported normalization mode {mode!r}")
+
+
+def eagle_frames(frames: torch.Tensor, *, crop_scale: float, image_size: int) -> torch.Tensor:
+    """[N, 3, H, W] uint8 -> [N, 3, S, S] uint8 via gr00t eval video legs.
+
+    VideoToTensor (/255 fp32), VideoCrop eval (center crop at int(H*scale)),
+    VideoResize (bilinear, antialias), VideoToNumpy ((x*255).to(uint8), which
+    truncates). This host path is what RLinf rollouts run: its device
+    transform is skipped because the composed transform stays in training
+    mode. Runs on CPU on purpose; the CUDA resize differs by 1 LSB.
+    """
+    _, _, height, width = frames.shape
+    flat = frames.cpu().to(torch.float32) / 255.0
+    if crop_scale < 1.0:
+        flat = TVF.center_crop(flat, [int(height * crop_scale), int(width * crop_scale)])
+    flat = TVF.resize(
+        flat,
+        [image_size, image_size],
+        interpolation=TVF.InterpolationMode.BILINEAR,
+        antialias=True,
+    )
+    return (flat * 255).to(torch.uint8)
+
+
+def eagle_pixel_values(frames_uint8: torch.Tensor) -> torch.Tensor:
+    """Eagle processor's fused rescale+normalize: (x - 127.5) / 127.5 in fp32."""
+    return (frames_uint8.to(torch.float32) - 127.5) / 127.5
+
+
+def build_prompt(task: str, *, num_images: int, tokens_per_image: int) -> str:
+    """Eagle qwen3-chat template with `<image-k>` expanded by the Eagle processor."""
+    images = "".join(
+        f"<image {idx + 1}>{IMG_START_TOKEN}{IMG_CONTEXT_TOKEN * tokens_per_image}{IMG_END_TOKEN}"
+        for idx in range(num_images)
+    )
+    return (
+        f"<|im_start|>system\n{SYSTEM_PROMPT}<|im_end|>\n"
+        f"<|im_start|>user\n{images}{task}<|im_end|>\n"
+        "<|im_start|>assistant\n"
+    )
+
+
+def _as_frames(value: Any, batch_size: int) -> torch.Tensor:
+    """Camera frames as [B, 3, H, W] uint8; accepts HWC/CHW, batched or not."""
+    tensor = torch.as_tensor(np.asarray(value) if not isinstance(value, torch.Tensor) else value)
+    if tensor.dtype != torch.uint8:
+        raise ValueError(f"GR00T N1.5 expects uint8 frames, got {tensor.dtype}")
+    if tensor.ndim == 3:
+        tensor = tensor.unsqueeze(0)
+    if tensor.ndim != 4 or tensor.shape[0] != batch_size:
+        raise ValueError(f"Expected {batch_size} frames per camera, got shape {tuple(tensor.shape)}")
+    if tensor.shape[-1] == 3:
+        tensor = tensor.permute(0, 3, 1, 2)
+    elif tensor.shape[1] != 3:
+        raise ValueError(f"Could not infer RGB channel axis from {tuple(tensor.shape)}")
+    return tensor.contiguous()
+
+
+def _as_batch(value: Any, *, dtype: torch.dtype, ndim: int) -> torch.Tensor:
+    tensor = torch.as_tensor(value, dtype=dtype)
+    while tensor.ndim < ndim:
+        tensor = tensor.unsqueeze(0)
+    return tensor
+
+
+class GR00TN15Preprocessor:
+    """Turns one request observation (possibly batched) into a `GR00TN15Observation`."""
+
+    def __init__(
+        self,
+        config: GR00TN15ProcessorConfig,
+        *,
+        model_path: str | Path,
+        tokenizer_path: str | Path,
+    ):
+        from transformers import AutoTokenizer
+
+        self.config = config
+        self.layout, self.state_stats, self.action_stats = load_embodiment_stats(
+            model_path, config.embodiment_tag
+        )
+        self.embodiment_id = EMBODIMENT_TAG_TO_ID[config.embodiment_tag]
+        self.tokenizer = AutoTokenizer.from_pretrained(str(tokenizer_path))
+        self.tokenizer.padding_side = "left"
+
+    def __call__(self, raw: dict[str, Any]) -> GR00TN15Observation:
+        if raw.get("input_ids") is not None:
+            return self._from_preprocessed(raw)
+        prompts = raw.get("prompt", "")
+        prompts = [str(p) for p in prompts] if isinstance(prompts, list) else [str(prompts)]
+        batch_size = len(prompts)
+        pixel_values = self._pixels(raw["images"], batch_size)
+        input_ids, attention_mask = self._tokenize(prompts)
+        state, state_mask = self._state(raw.get("state"), batch_size)
+        return GR00TN15Observation(
+            prompt=prompts,
+            pixel_values=pixel_values,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            state=state,
+            state_mask=state_mask,
+            embodiment_id=torch.full((batch_size,), self.embodiment_id, dtype=torch.long),
+            noise=self._noise(raw.get("noise"), batch_size),
+            step_noise=self._step_noise(raw.get("step_noise"), batch_size),
+            batch_size=batch_size,
+            num_cameras=len(self.layout.video_keys),
+        )
+
+    def _pixels(self, images: dict[str, Any], batch_size: int) -> torch.Tensor:
+        missing = [key for key in self.layout.video_keys if key not in images]
+        if missing:
+            raise ValueError(f"GR00T N1.5 request is missing cameras {missing}")
+        # [B, V, 3, H, W] -> sample-major [B * V, 3, H, W].
+        frames = torch.stack(
+            [_as_frames(images[key], batch_size) for key in self.layout.video_keys], dim=1
+        )
+        frames = eagle_frames(
+            frames.flatten(0, 1),
+            crop_scale=self.config.crop_scale,
+            image_size=self.config.image_size,
+        )
+        return eagle_pixel_values(frames)
+
+    def _tokenize(self, prompts: list[str]) -> tuple[torch.Tensor, torch.Tensor]:
+        texts = [
+            build_prompt(
+                prompt,
+                num_images=len(self.layout.video_keys),
+                tokens_per_image=self.config.tokens_per_image,
+            )
+            for prompt in prompts
+        ]
+        encoded = self.tokenizer(texts, return_tensors="pt", padding=True)
+        input_ids, attention_mask = encoded["input_ids"], encoded["attention_mask"]
+        pad = self.config.max_seq_len - input_ids.shape[1]
+        # RLinf F.pad with a negative width would silently drop the prompt tail.
+        if pad < 0:
+            raise ValueError(
+                f"GR00T N1.5 prompt has {input_ids.shape[1]} tokens, "
+                f"more than max_seq_len={self.config.max_seq_len}"
+            )
+        input_ids = torch.nn.functional.pad(input_ids, (0, pad), value=0)
+        attention_mask = torch.nn.functional.pad(attention_mask, (0, pad), value=0)
+        return input_ids, attention_mask
+
+    def normalize_state(self, raw_state: torch.Tensor) -> torch.Tensor:
+        """[B, D_raw] raw state (keys concatenated in layout order) -> [B, D_raw] normalized."""
+        state = raw_state.to(torch.float32)
+        if self.config.state_bf16_roundtrip:
+            state = state.to(torch.bfloat16).float()
+        expected = sum(self.state_stats.dims)
+        if state.shape[-1] != expected:
+            raise ValueError(f"GR00T N1.5 state must have {expected} dims, got {state.shape[-1]}")
+        parts, offset = [], 0
+        for key, dim, mode in zip(
+            self.state_stats.keys, self.state_stats.dims, self.state_stats.modes
+        ):
+            parts.append(normalize(state[..., offset : offset + dim], mode, self.state_stats.stats[key]))
+            offset += dim
+        return torch.cat(parts, dim=-1)
+
+    def _state(self, raw_state: Any, batch_size: int) -> tuple[torch.Tensor, torch.Tensor]:
+        max_dim = self.config.max_state_dim
+        if raw_state is None:
+            return (
+                torch.zeros(batch_size, 1, max_dim),
+                torch.zeros(batch_size, 1, max_dim, dtype=torch.bool),
+            )
+        state = self.normalize_state(_as_batch(raw_state, dtype=torch.float32, ndim=2))
+        if state.shape[0] != batch_size:
+            raise ValueError(f"Expected {batch_size} states, got {state.shape[0]}")
+        dims = state.shape[-1]
+        padded = torch.nn.functional.pad(state, (0, max_dim - dims)).unsqueeze(1)
+        mask = torch.zeros(batch_size, 1, max_dim, dtype=torch.bool)
+        mask[..., :dims] = True
+        return padded, mask
+
+    def _noise(self, noise: Any, batch_size: int) -> torch.Tensor | None:
+        if noise is None:
+            return None
+        tensor = _as_batch(noise, dtype=torch.float32, ndim=3)
+        expected = (batch_size, self.config.action_horizon, self.config.action_dim)
+        if tuple(tensor.shape) != expected:
+            raise ValueError(f"GR00T N1.5 noise must be {expected}, got {tuple(tensor.shape)}")
+        return tensor
+
+    def _step_noise(self, step_noise: Any, batch_size: int) -> torch.Tensor | None:
+        if step_noise is None:
+            return None
+        tensor = _as_batch(step_noise, dtype=torch.float32, ndim=4)
+        expected = (
+            batch_size,
+            self.config.num_inference_steps,
+            self.config.action_horizon,
+            self.config.action_dim,
+        )
+        if tuple(tensor.shape) != expected:
+            raise ValueError(f"GR00T N1.5 step_noise must be {expected}, got {tuple(tensor.shape)}")
+        return tensor
+
+    def _from_preprocessed(self, raw: dict[str, Any]) -> GR00TN15Observation:
+        """Bypass: input_ids/attention_mask/pixel_values/state are model inputs already."""
+        input_ids = _as_batch(raw["input_ids"], dtype=torch.long, ndim=2)
+        batch_size = input_ids.shape[0]
+        pixel_values = torch.as_tensor(raw["pixel_values"])
+        if pixel_values.ndim == 5:
+            pixel_values = pixel_values.flatten(0, 1)
+        state = _as_batch(raw["state"], dtype=torch.float32, ndim=3)
+        state_mask = raw.get("state_mask")
+        embodiment_id = raw.get("embodiment_id")
+        prompts = raw.get("prompt") or [""] * batch_size
+        return GR00TN15Observation(
+            prompt=[str(p) for p in prompts] if isinstance(prompts, list) else [str(prompts)],
+            pixel_values=pixel_values,
+            input_ids=input_ids,
+            attention_mask=_as_batch(raw["attention_mask"], dtype=torch.long, ndim=2),
+            state=state,
+            state_mask=(
+                torch.ones_like(state, dtype=torch.bool)
+                if state_mask is None
+                else _as_batch(state_mask, dtype=torch.bool, ndim=3)
+            ),
+            embodiment_id=(
+                torch.full((batch_size,), self.embodiment_id, dtype=torch.long)
+                if embodiment_id is None
+                else _as_batch(embodiment_id, dtype=torch.long, ndim=1)
+            ),
+            noise=self._noise(raw.get("noise"), batch_size),
+            step_noise=self._step_noise(raw.get("step_noise"), batch_size),
+            batch_size=batch_size,
+            num_cameras=pixel_values.shape[0] // batch_size,
+        )
+
+
+class GR00TN15ActionDecoder:
+    """Normalized [B, T, action_dim] model output -> per-key and concatenated raw actions."""
+
+    def __init__(self, action_stats: NormalizationStats):
+        self.stats = action_stats
+
+    @property
+    def valid_action_dim(self) -> int:
+        return sum(self.stats.dims)
+
+    def decode(self, normalized: torch.Tensor) -> dict[str, torch.Tensor]:
+        """gr00t ConcatTransform.unapply + StateActionTransform.unapply, in fp32 on CPU."""
+        action = normalized.detach().float().cpu()
+        out, offset = {}, 0
+        for key, dim, mode in zip(self.stats.keys, self.stats.dims, self.stats.modes):
+            out[key] = unnormalize(action[..., offset : offset + dim], mode, self.stats.stats[key])
+            offset += dim
+        return out
+
+    def concat(self, decoded: dict[str, torch.Tensor]) -> torch.Tensor:
+        return torch.cat([decoded[key] for key in self.stats.keys], dim=-1)
+
+
+def libero_env_action(raw_action: torch.Tensor, *, chunk_size: int) -> np.ndarray:
+    """RLinf `convert_to_libero_action_n1d5`: gripper [0, 1] -> sign(1 - 2g)."""
+    action = raw_action[:, :chunk_size].numpy().copy()
+    action[..., -1] = 1 - 2 * (action[..., -1] - 0.0) / (1.0 - 0.0)
+    action[..., -1] = np.sign(action[..., -1])
+    return action
+
+
+__all__ = [
+    "EMBODIMENT_LAYOUTS",
+    "EMBODIMENT_TAG_TO_ID",
+    "EmbodimentLayout",
+    "GR00TN15ActionDecoder",
+    "GR00TN15Observation",
+    "GR00TN15Preprocessor",
+    "GR00TN15ProcessorConfig",
+    "build_prompt",
+    "eagle_frames",
+    "eagle_pixel_values",
+    "libero_env_action",
+    "load_embodiment_stats",
+]
