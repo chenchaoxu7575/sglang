@@ -5,6 +5,8 @@ Numerical parity with the HF reference is checked offline by
 `manual/gr00t_n15_parity.py`.
 """
 
+import json
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -287,6 +289,7 @@ from sglang.multimodal_gen.configs.sample.gr00t_n15 import (  # noqa: E402
     GR00TN15SamplingParams,
 )
 from sglang.multimodal_gen.registry import (  # noqa: E402
+    _get_config_info,
     get_non_diffusers_pipeline_name,
 )
 from sglang.multimodal_gen.runtime.entrypoints.action.protocol import (  # noqa: E402
@@ -459,6 +462,25 @@ def test_registry_patterns_do_not_collide():
     )
     assert get_non_diffusers_pipeline_name("lerobot/pi05_base") == "Pi05Pipeline"
     assert get_non_diffusers_pipeline_name("/ckpt/gr00t_n16_gr1") is None
+
+
+def test_local_checkpoints_are_identified_by_config_model_type(tmp_path):
+    # RLinf names its N1.5, N1.6 and N1.7 checkpoints alike; only config.json
+    # tells them apart.
+    def checkpoint(name, model_type):
+        path = tmp_path / name
+        path.mkdir()
+        (path / "config.json").write_text(json.dumps({"model_type": model_type}))
+        return str(path)
+
+    n15 = checkpoint("my-finetune", "gr00t_n1_5")
+    n16 = checkpoint("RLinf-Gr00t-N1d6-Spatial", "Gr00tN1d6")
+
+    assert get_non_diffusers_pipeline_name(n15) == "GR00TN15Pipeline"
+    _get_config_info.cache_clear()
+    assert _get_config_info(n15).pipeline_config_cls is GR00TN15PipelineConfig
+    assert get_non_diffusers_pipeline_name(n16) is None
+    _get_config_info.cache_clear()
 
 
 def test_metadata_is_model_specific():
