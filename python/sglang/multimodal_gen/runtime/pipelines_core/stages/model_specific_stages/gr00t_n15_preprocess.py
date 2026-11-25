@@ -1,7 +1,9 @@
+# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright 2025 The RLinf Authors.
 # SPDX-License-Identifier: Apache-2.0
 # Pre/post-processing adapted from NVIDIA Isaac-GR00T (gr00t/model/transforms.py,
-# gr00t/data/transform/state_action.py, Apache-2.0) and RLinf's batched device
-# Eagle transform (rlinf/models/embodiment/gr00t, Apache-2.0).
+# gr00t/data/transform/{video,state_action}.py, Apache-2.0) and RLinf's GR00T
+# observation/action conversion (rlinf/models/embodiment/gr00t, Apache-2.0).
 """Server-side GR00T N1.5 observation processing and action decoding.
 
 Raw path: uint8 camera frames, task string and raw state in; Eagle pixels,

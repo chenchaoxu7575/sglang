@@ -1,6 +1,9 @@
+# Copyright 2025 The RLinf Authors.
+# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # Sampling follows RLinf's GR00T N1.5 rollout head
-# (rlinf/models/embodiment/gr00t/gr00t_n1d5/gr00t_action_model.py, Apache-2.0).
+# (rlinf/models/embodiment/gr00t/gr00t_n1d5/gr00t_action_model.py, Apache-2.0)
+# on top of Isaac-GR00T's FlowmatchingActionHead (Apache-2.0).
 """GR00T N1.5 policy: prefix encode, per-step velocity, flow-matching loop.
 
 The stage framework drives three calls:

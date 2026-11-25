@@ -1,6 +1,10 @@
+# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright 2025 The HuggingFace Team. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-# Adapted from NVIDIA Isaac-GR00T (gr00t/model, Apache-2.0) and the Eagle 2.5 VL
-# backbone it ships (MIT); see https://github.com/NVIDIA/Isaac-GR00T.
+# Adapted from NVIDIA Isaac-GR00T gr00t/model (Apache-2.0,
+# https://github.com/NVIDIA/Isaac-GR00T), its Eagle 2.5 VL wrapper
+# (Copyright (c) 2025 NVIDIA, MIT License), and the transformers SigLIP/Qwen3
+# and diffusers attention/embedding modules those build on (Apache-2.0).
 """GR00T N1.5 network: Eagle 2.5 backbone (SigLIP + truncated Qwen3) and the
 flow-matching action head, written to reproduce the HF reference numerics.
 
