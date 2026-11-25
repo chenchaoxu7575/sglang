@@ -26,6 +26,7 @@ import msgspec
 import torch
 from torch import nn
 
+from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.models.vlas.gr00t_n15_core import (
     _KEY_PREFIXES,
     GR00TN15ArchConfig,
@@ -270,15 +271,17 @@ class GR00TN15PolicyModel(nn.Module):
         expected = observation.pixel_values.shape[0] * self.cfg.num_image_tokens
         if int((observation.input_ids == self.cfg.image_token_index).sum()) != expected:
             raise ValueError("GR00T N1.5 image token count does not match pixel_values")
-        backbone = self.core.forward_backbone(
-            pixel_values=observation.pixel_values.to(self.device, dtype=self.dtype),
-            input_ids=input_ids,
-            attention_mask=observation.attention_mask.to(self.device),
-        )
         embodiment_id = observation.embodiment_id.to(self.device)
         state = observation.state.to(self.device, dtype=self.dtype)
+        with set_forward_context(current_timestep=0, attn_metadata=None):
+            backbone = self.core.forward_backbone(
+                pixel_values=observation.pixel_values.to(self.device, dtype=self.dtype),
+                input_ids=input_ids,
+                attention_mask=observation.attention_mask.to(self.device),
+            )
+            vl_embs = self.core.process_backbone(backbone)
         return GR00TN15Context(
-            vl_embs=self.core.process_backbone(backbone),
+            vl_embs=vl_embs,
             state_features=self.core.encode_state(state, embodiment_id),
             embodiment_id=embodiment_id,
             backbone_features=backbone,
@@ -289,13 +292,14 @@ class GR00TN15PolicyModel(nn.Module):
         self, context: GR00TN15Context, x_t: torch.Tensor, timestep: torch.Tensor
     ) -> torch.Tensor:
         """Velocity at bucketed `timestep` ([B] int64); pure function of its inputs."""
-        return self.core.action_head.velocity(
-            vl_embs=context.vl_embs,
-            state_features=context.state_features,
-            x_t=x_t,
-            timestep=timestep,
-            embodiment_id=context.embodiment_id,
-        )
+        with set_forward_context(current_timestep=0, attn_metadata=None):
+            return self.core.action_head.velocity(
+                vl_embs=context.vl_embs,
+                state_features=context.state_features,
+                x_t=x_t,
+                timestep=timestep,
+                embodiment_id=context.embodiment_id,
+            )
 
     def sample_noise(
         self, batch_size: int, *, generator: torch.Generator | None = None

@@ -6,19 +6,22 @@ Numerical parity with the HF reference is checked offline by
 """
 
 import json
+from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.nn.functional as F
 from safetensors.torch import save_file
 
+from sglang.multimodal_gen.runtime.layers.attention import selector
+from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.models.vlas import gr00t_n15_core as core_mod
 from sglang.multimodal_gen.runtime.models.vlas.gr00t_n15_core import (
+    Attention,
     GR00TN15ArchConfig,
     build_core_model,
     load_core_weights,
     map_checkpoint_key,
-    padded_causal_attention,
 )
 from sglang.multimodal_gen.runtime.models.vlas.gr00t_n15_policy import (
     GR00TN15PolicyModel,
@@ -34,6 +37,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.g
     normalize,
     unnormalize,
 )
+from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 
 TINY = GR00TN15ArchConfig(
     vision_hidden_size=32,
@@ -144,33 +148,79 @@ def test_load_core_weights_reports_missing_tensors(tmp_path):
         load_core_weights(_random_model(), [path])
 
 
-def test_padded_causal_attention_matches_trimmed_segments(monkeypatch):
+@pytest.fixture(autouse=True)
+def _cpu_attention(monkeypatch):
+    """No server args outside `sglang serve`; pin SDPA so CPU tensors work on GPU hosts."""
+    monkeypatch.setattr(
+        selector,
+        "get_global_server_args",
+        lambda: SimpleNamespace(attention_backend=None),
+    )
+    monkeypatch.setattr(
+        core_mod, "_ATTENTION_BACKENDS", frozenset({AttentionBackendEnum.TORCH_SDPA})
+    )
+    with set_forward_context(current_timestep=0, attn_metadata=None):
+        yield
+
+
+def _padded_causal(attn: Attention, q, k, v, mask) -> torch.Tensor:
+    return attn.forward_padded_causal(
+        q, k, v, attention_mask=mask, unpad=core_mod.build_unpad_info(mask)
+    )
+
+
+def _check_trimmed_segments(out, q, k, v, mask, *, atol=None, rtol=None) -> None:
+    for b in range(mask.shape[0]):
+        idx = mask[b].nonzero().flatten()
+        groups = q.shape[2] // k.shape[2]
+        ref = F.scaled_dot_product_attention(
+            q[b, idx].float().transpose(0, 1),
+            k[b, idx].float().repeat_interleave(groups, dim=1).transpose(0, 1),
+            v[b, idx].float().repeat_interleave(groups, dim=1).transpose(0, 1),
+            is_causal=True,
+            scale=q.shape[-1] ** -0.5,
+        ).transpose(0, 1)
+        torch.testing.assert_close(out[b, idx].float(), ref, atol=atol, rtol=rtol)
+        assert torch.equal(out[b, mask[b] == 0], torch.zeros_like(out[b, mask[b] == 0]))
+
+
+def test_padded_causal_attention_matches_trimmed_segments():
     """HF FA2 unpad contract: valid rows attend causally within their own
     contiguous segment, padded rows come out as exact zeros."""
-    monkeypatch.setattr(core_mod, "_flash_attn", lambda: None)
     gen = torch.Generator().manual_seed(0)
     q, k, v = (torch.randn(2, 8, 4, 8, generator=gen) for _ in range(3))
     k, v = k[:, :, :2], v[:, :, :2]  # GQA: 4 query heads, 2 kv heads
     mask = torch.tensor([[0, 0, 1, 1, 1, 1, 0, 0], [1, 1, 1, 1, 1, 1, 1, 0]])
-    out = padded_causal_attention(
-        q,
-        k,
-        v,
-        scale=8**-0.5,
-        attention_mask=mask,
-        unpad=core_mod.build_unpad_info(mask),
+    attn = Attention(num_heads=4, head_size=8, num_kv_heads=2, causal=True)
+    assert attn.backend == AttentionBackendEnum.TORCH_SDPA
+    out = _padded_causal(attn, q, k, v, mask)
+    _check_trimmed_segments(out, q, k, v, mask)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_padded_causal_attention_fa_varlen_matches_trimmed_segments(monkeypatch):
+    """Same contract on the FlashAttention varlen path (GQA, bf16)."""
+    monkeypatch.setattr(
+        core_mod,
+        "_ATTENTION_BACKENDS",
+        frozenset({AttentionBackendEnum.FA, AttentionBackendEnum.TORCH_SDPA}),
     )
-    for b in range(2):
-        idx = mask[b].nonzero().flatten()
-        ref = F.scaled_dot_product_attention(
-            q[b, idx].transpose(0, 1),
-            k[b, idx].repeat_interleave(2, dim=1).transpose(0, 1),
-            v[b, idx].repeat_interleave(2, dim=1).transpose(0, 1),
-            is_causal=True,
-            scale=8**-0.5,
-        ).transpose(0, 1)
-        torch.testing.assert_close(out[b, idx], ref)
-        assert torch.equal(out[b, mask[b] == 0], torch.zeros_like(out[b, mask[b] == 0]))
+    with torch.device("cuda"):
+        gen = torch.Generator("cuda").manual_seed(0)
+        q, k, v = (
+            torch.randn(2, 40, 4, 64, generator=gen, dtype=torch.bfloat16)
+            for _ in range(3)
+        )
+        k, v = k[:, :, :2], v[:, :, :2]
+        mask = torch.ones(2, 40, dtype=torch.long)
+        mask[0, :7] = 0
+        mask[1, -3:] = 0
+        with core_mod.set_default_torch_dtype(torch.bfloat16):
+            attn = Attention(num_heads=4, head_size=64, num_kv_heads=2, causal=True)
+    if attn.backend != AttentionBackendEnum.FA:
+        pytest.skip(f"platform picked {attn.backend.name}")
+    out = _padded_causal(attn, q, k, v, mask)
+    _check_trimmed_segments(out, q, k, v, mask, atol=2e-2, rtol=2e-2)
 
 
 def _observation(batch: int, *, seq_len: int = 14) -> GR00TN15Observation:

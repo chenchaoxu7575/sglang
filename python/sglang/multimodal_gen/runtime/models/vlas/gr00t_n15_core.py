@@ -8,22 +8,26 @@
 """GR00T N1.5 network: Eagle 2.5 backbone (SigLIP + truncated Qwen3) and the
 flow-matching action head, written to reproduce the HF reference numerics.
 
-This module depends only on torch (and optionally flash-attn), so it can be
-loaded outside a full SGLang runtime for parity checks.
+Attention goes through SGLang `LocalAttention`, so the module must run under
+`set_forward_context` with global server args set.
 """
 
 from __future__ import annotations
 
 import math
-from functools import lru_cache
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Iterable
 
 import msgspec
 import torch
 import torch.nn.functional as F
 from safetensors import safe_open
 from torch import nn
+
+from sglang.multimodal_gen.runtime.layers.attention import LocalAttention
+from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import SDPAImpl
+from sglang.multimodal_gen.runtime.loader.utils import set_default_torch_dtype
+from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 
 
 class GR00TN15ArchConfig(msgspec.Struct, frozen=True, kw_only=True):
@@ -118,21 +122,77 @@ class GR00TN15ArchConfig(msgspec.Struct, frozen=True, kw_only=True):
 
 # ===== Attention kernels =====
 
+# Same set as pi0.5; the platform picks FA where the head size allows, else SDPA.
+_ATTENTION_BACKENDS = frozenset(
+    {AttentionBackendEnum.FA, AttentionBackendEnum.TORCH_SDPA}
+)
 
-class _FlashAttn2(msgspec.Struct, frozen=True):
-    flash_attn_func: Callable
-    flash_attn_varlen_func: Callable
 
+class Attention(nn.Module):
+    """SGLang `LocalAttention` on [B, S, H, D]; adds the padded-causal varlen path.
 
-@lru_cache(maxsize=1)
-def _flash_attn() -> _FlashAttn2 | None:
-    # HF runs SigLIP and Qwen3 with flash-attn 2; use the same kernel when present.
-    # flash-attn-4 installs a `flash_attn` namespace without these entry points.
-    try:
-        from flash_attn import flash_attn_func, flash_attn_varlen_func
-    except ImportError:
-        return None
-    return _FlashAttn2(flash_attn_func, flash_attn_varlen_func)
+    Must run under `set_forward_context`.
+    """
+
+    def __init__(
+        self,
+        *,
+        num_heads: int,
+        head_size: int,
+        num_kv_heads: int | None = None,
+        causal: bool,
+    ):
+        super().__init__()
+        self.attn = LocalAttention(
+            num_heads=num_heads,
+            head_size=head_size,
+            num_kv_heads=num_kv_heads,
+            softmax_scale=head_size**-0.5,
+            causal=causal,
+            supported_attention_backends=set(_ATTENTION_BACKENDS),
+        )
+
+    @property
+    def backend(self) -> AttentionBackendEnum:
+        return self.attn.backend
+
+    def forward(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+    ) -> torch.Tensor:
+        return self.attn(q, k, v)
+
+    def forward_padded_causal(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        attention_mask: torch.Tensor,
+        unpad: UnpadInfo | None,
+    ) -> torch.Tensor:
+        """Causal attention over valid tokens; padded query rows come out as zeros.
+
+        Matches HF `_flash_attention_forward` with a padding mask (unpad, varlen,
+        re-pad with zeros). Pad rows still feed the unmasked action head, so their
+        exact value is part of the contract.
+        """
+        if unpad is None:
+            return self.forward(q, k, v)
+        # SDPA-family impls only offer a per-segment host loop for varlen.
+        if isinstance(self.attn.attn_impl, SDPAImpl):
+            return _sdpa_padded_causal(
+                q, k, v, scale=self.attn.softmax_scale, attention_mask=attention_mask
+            )
+        batch, seq_len = q.shape[:2]
+        q_u, k_u, v_u = (
+            t.reshape(batch * seq_len, *t.shape[2:])[unpad.indices] for t in (q, k, v)
+        )
+        out_u = self.attn.attn_impl.forward_varlen(
+            q_u, k_u, v_u, cu_seqlens=unpad.cu_seqlens, max_seqlen=unpad.max_seqlen
+        )
+        out = out_u.new_zeros(batch * seq_len, *out_u.shape[1:])
+        out[unpad.indices] = out_u
+        return out.view(batch, seq_len, *out_u.shape[1:])
 
 
 class UnpadInfo(msgspec.Struct, frozen=True):
@@ -179,54 +239,15 @@ def _sdpa_bshd(
     return out.transpose(1, 2)
 
 
-def dense_attention(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, *, scale: float, causal: bool
-) -> torch.Tensor:
-    """Unmasked attention on [B, S, H, D] tensors (HF flash_attention_2 path)."""
-    fa = _flash_attn()
-    if fa is not None and q.is_cuda:
-        return fa.flash_attn_func(q, k, v, 0.0, softmax_scale=scale, causal=causal)
-    return _sdpa_bshd(q, k, v, scale=scale, attn_mask=None, is_causal=causal)
-
-
-def padded_causal_attention(
+def _sdpa_padded_causal(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
     *,
     scale: float,
     attention_mask: torch.Tensor,
-    unpad: UnpadInfo | None,
 ) -> torch.Tensor:
-    """Causal attention over valid tokens; padded query rows come out as zeros.
-
-    Matches HF `_flash_attention_forward` with a padding mask (unpad, varlen,
-    re-pad with zeros). Pad rows still feed the unmasked action head, so their
-    exact value is part of the contract.
-    """
-    if unpad is None:
-        return dense_attention(q, k, v, scale=scale, causal=True)
-    batch, seq_len = q.shape[:2]
-    fa = _flash_attn()
-    if fa is not None and q.is_cuda:
-        q_u = q.reshape(batch * seq_len, *q.shape[2:])[unpad.indices]
-        k_u = k.reshape(batch * seq_len, *k.shape[2:])[unpad.indices]
-        v_u = v.reshape(batch * seq_len, *v.shape[2:])[unpad.indices]
-        out_u = fa.flash_attn_varlen_func(
-            q_u,
-            k_u,
-            v_u,
-            cu_seqlens_q=unpad.cu_seqlens,
-            cu_seqlens_k=unpad.cu_seqlens,
-            max_seqlen_q=unpad.max_seqlen,
-            max_seqlen_k=unpad.max_seqlen,
-            dropout_p=0.0,
-            softmax_scale=scale,
-            causal=True,
-        )
-        out = out_u.new_zeros(batch * seq_len, *out_u.shape[1:])
-        out[unpad.indices] = out_u
-        return out.view(batch, seq_len, *out_u.shape[1:])
+    seq_len = q.shape[1]
     valid = attention_mask.bool()
     causal = torch.ones(seq_len, seq_len, dtype=torch.bool, device=q.device).tril()
     mask = causal[None, None] & valid[:, None, None, :]
@@ -264,21 +285,21 @@ class _SiglipAttention(nn.Module):
         dim = cfg.vision_hidden_size
         self.num_heads = cfg.vision_num_heads
         self.head_dim = dim // self.num_heads
-        self.scale = self.head_dim**-0.5
         self.q_proj = nn.Linear(dim, dim)
         self.k_proj = nn.Linear(dim, dim)
         self.v_proj = nn.Linear(dim, dim)
         self.out_proj = nn.Linear(dim, dim)
+        self.attn = Attention(
+            num_heads=self.num_heads, head_size=self.head_dim, causal=False
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         batch, seq_len, dim = x.shape
         shape = (batch, seq_len, self.num_heads, self.head_dim)
-        out = dense_attention(
+        out = self.attn(
             self.q_proj(x).view(shape),
             self.k_proj(x).view(shape),
             self.v_proj(x).view(shape),
-            scale=self.scale,
-            causal=False,
         )
         return self.out_proj(out.reshape(batch, seq_len, dim).contiguous())
 
@@ -395,7 +416,6 @@ class _Qwen3Attention(nn.Module):
         self.num_heads = cfg.llm_num_heads
         self.num_kv_heads = cfg.llm_num_kv_heads
         self.head_dim = cfg.llm_head_dim
-        self.scale = self.head_dim**-0.5
         hidden = cfg.llm_hidden_size
         self.q_proj = nn.Linear(hidden, self.num_heads * self.head_dim, bias=False)
         self.k_proj = nn.Linear(hidden, self.num_kv_heads * self.head_dim, bias=False)
@@ -403,6 +423,12 @@ class _Qwen3Attention(nn.Module):
         self.o_proj = nn.Linear(self.num_heads * self.head_dim, hidden, bias=False)
         self.q_norm = _RMSNorm(self.head_dim, cfg.llm_rms_norm_eps)
         self.k_norm = _RMSNorm(self.head_dim, cfg.llm_rms_norm_eps)
+        self.attn = Attention(
+            num_heads=self.num_heads,
+            head_size=self.head_dim,
+            num_kv_heads=self.num_kv_heads,
+            causal=True,
+        )
 
     def forward(
         self,
@@ -417,11 +443,10 @@ class _Qwen3Attention(nn.Module):
         q = self.q_norm(self.q_proj(x).view(batch, seq_len, -1, self.head_dim))
         k = self.k_norm(self.k_proj(x).view(batch, seq_len, -1, self.head_dim))
         v = self.v_proj(x).view(batch, seq_len, -1, self.head_dim)
-        out = padded_causal_attention(
+        out = self.attn.forward_padded_causal(
             _apply_rope(q, cos, sin),
             _apply_rope(k, cos, sin),
             v,
-            scale=self.scale,
             attention_mask=attention_mask,
             unpad=unpad,
         )
@@ -497,28 +522,25 @@ class _DiffusersAttention(nn.Module):
         inner = heads * dim_head
         kv_dim = query_dim if kv_dim is None else kv_dim
         self.heads = heads
+        self.head_dim = dim_head
         self.to_q = nn.Linear(query_dim, inner)
         self.to_k = nn.Linear(kv_dim, inner)
         self.to_v = nn.Linear(kv_dim, inner)
         self.to_out = nn.ModuleList([nn.Linear(inner, query_dim)])
+        self.attn = Attention(num_heads=heads, head_size=dim_head, causal=False)
 
     def forward(
         self, x: torch.Tensor, encoder_hidden_states: torch.Tensor | None = None
     ) -> torch.Tensor:
         context = x if encoder_hidden_states is None else encoder_hidden_states
         batch = context.shape[0]
-        query = self.to_q(x)
-        key = self.to_k(context)
-        value = self.to_v(context)
-        head_dim = key.shape[-1] // self.heads
-        query = query.view(batch, -1, self.heads, head_dim).transpose(1, 2)
-        key = key.view(batch, -1, self.heads, head_dim).transpose(1, 2)
-        value = value.view(batch, -1, self.heads, head_dim).transpose(1, 2)
-        out = F.scaled_dot_product_attention(
-            query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False
+        shape = (batch, -1, self.heads, self.head_dim)
+        out = self.attn(
+            self.to_q(x).view(shape),
+            self.to_k(context).view(shape),
+            self.to_v(context).view(shape),
         )
-        out = out.transpose(1, 2).reshape(batch, -1, self.heads * head_dim)
-        return self.to_out[0](out.to(query.dtype))
+        return self.to_out[0](out.reshape(batch, -1, self.heads * self.head_dim))
 
 
 class _GeluTanhProj(nn.Module):
@@ -959,7 +981,8 @@ def build_core_model(
     with_value_head: bool,
 ) -> GR00TN15CoreModel:
     """Allocate uninitialized parameters on `device`; weights must be loaded after."""
-    with torch.device("meta"):
+    # The default dtype is what LocalAttention resolves its backend for.
+    with set_default_torch_dtype(dtype), torch.device("meta"):
         model = GR00TN15CoreModel(cfg, with_value_head=with_value_head)
     model = model.to_empty(device=device).to(dtype)
     return model.eval().requires_grad_(False)

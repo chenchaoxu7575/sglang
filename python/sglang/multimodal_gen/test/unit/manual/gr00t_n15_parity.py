@@ -19,8 +19,9 @@ Usage:
   python gr00t_n15_parity.py --ckpt <dir> --dumps <dir> \
       [--value-head value_head.safetensors] [--tokenizer <eagle dir>] [--out report.json]
 
-Runs without an installed SGLang runtime: on ImportError the three GR00T
-modules are loaded from this source tree by path.
+Needs the SGLang diffusion runtime importable (attention goes through
+`LocalAttention`); on ImportError of the GR00T modules alone they are loaded
+from this source tree by path.
 """
 
 from __future__ import annotations
@@ -62,6 +63,14 @@ def _import_gr00t():
 
 
 core_mod, prep_mod, policy_mod = _import_gr00t()
+
+from sglang.multimodal_gen.runtime.managers.forward_context import (  # noqa: E402
+    set_forward_context,
+)
+from sglang.multimodal_gen.runtime.server_args import (  # noqa: E402
+    ServerArgs,
+    set_global_server_args,
+)
 
 
 def compare(ours: torch.Tensor, ref: torch.Tensor) -> dict:
@@ -262,6 +271,8 @@ def main() -> None:
     args = ap.parse_args()
 
     dumps = Path(args.dumps)
+    # LocalAttention resolves its backend from the global server args.
+    set_global_server_args(ServerArgs(model_path=args.ckpt))
     load = lambda name: (
         load_file(str(dumps / name)) if (dumps / name).exists() else {}
     )  # noqa: E731
@@ -285,6 +296,19 @@ def main() -> None:
     chunk = ref["action_env"].shape[1]
 
     report = {}
+    with set_forward_context(current_timestep=0, attn_metadata=None):
+        _run_starts(
+            args, policy, preprocessor, decoder, refs, dumps, chunk, with_value, report
+        )
+    if args.out:
+        Path(args.out).write_text(json.dumps(report, indent=2))
+        print(f"\nwrote {args.out}")
+
+
+def _run_starts(
+    args, policy, preprocessor, decoder, refs, dumps, chunk, with_value, report
+):
+    ref = refs["ref_bf16"][0]
     for start in args.starts.split(","):
         if start == "isolated":
             ours = run_isolated(
@@ -308,9 +332,6 @@ def main() -> None:
         ref_rows.pop("value", None)
         _print(start, rows, ref_rows)
         report[start] = {"ours": rows, "ref_bf16_vs_ref_fp32": ref_rows}
-    if args.out:
-        Path(args.out).write_text(json.dumps(report, indent=2))
-        print(f"\nwrote {args.out}")
 
 
 if __name__ == "__main__":
