@@ -56,6 +56,9 @@ from sglang.multimodal_gen.configs.pipeline_configs.flux import (
 from sglang.multimodal_gen.configs.pipeline_configs.glm_image import (
     GlmImagePipelineConfig,
 )
+from sglang.multimodal_gen.configs.pipeline_configs.gr00t_n15 import (
+    GR00TN15PipelineConfig,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.hunyuan3d import (
     Hunyuan3D2PipelineConfig,
 )
@@ -122,6 +125,7 @@ from sglang.multimodal_gen.configs.sample.flux import (
     FluxSamplingParams,
 )
 from sglang.multimodal_gen.configs.sample.glmimage import GlmImageSamplingParams
+from sglang.multimodal_gen.configs.sample.gr00t_n15 import GR00TN15SamplingParams
 from sglang.multimodal_gen.configs.sample.helios import (
     HeliosDistilledSamplingParams,
     HeliosMidSamplingParams,
@@ -337,6 +341,11 @@ KNOWN_NON_DIFFUSERS_DIFFUSION_MODEL_PATTERNS: Dict[str, str] = {
     "lerobot/pi05": "Pi05Pipeline",
     "pi05": "Pi05Pipeline",
     "pi0.5": "Pi05Pipeline",
+    # GR00T N1.5 only; plain "gr00t" would also catch N1.6 checkpoints.
+    "gr00t-n1.5": "GR00TN15Pipeline",
+    "gr00t_n1.5": "GR00TN15Pipeline",
+    "gr00t-n1d5": "GR00TN15Pipeline",
+    "rlinf-gr00t": "GR00TN15Pipeline",
     "hunyuan3d": "Hunyuan3D2Pipeline",
     "flux.2-dev-nvfp4": "Flux2NvfpPipeline",
     "fal/ideogram-v4-fast": "Ideogram4FastPipeline",
@@ -769,6 +778,22 @@ def _register_configs():
         model_detectors=[
             lambda hf_id: "pi05" in hf_id.lower(),
             lambda hf_id: "pi0.5" in hf_id.lower(),
+        ],
+    )
+
+    # NVIDIA GR00T N1.5 action policies (Isaac-GR00T and RLinf checkpoints).
+    register_configs(
+        sampling_param_cls=GR00TN15SamplingParams,
+        pipeline_config_cls=GR00TN15PipelineConfig,
+        hf_model_paths=[
+            "nvidia/GR00T-N1.5-3B",
+            "RLinf/RLinf-Gr00t-SFT-Spatial",
+        ],
+        model_detectors=[
+            lambda hf_id: any(
+                pattern in hf_id.lower()
+                for pattern in ("gr00t-n1.5", "gr00t_n1.5", "gr00t-n1d5", "rlinf-gr00t")
+            ),
         ],
     )
 

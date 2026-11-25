@@ -14,12 +14,18 @@ import numpy as np
 from PIL import Image
 
 from sglang.multimodal_gen.configs.pipeline_configs.cosmos3 import Cosmos3Config
+from sglang.multimodal_gen.configs.pipeline_configs.gr00t_n15 import (
+    GR00TN15PipelineConfig,
+)
 from sglang.multimodal_gen.configs.sample.action import ActionSamplingParams
 from sglang.multimodal_gen.configs.sample.cosmos3 import Cosmos3SamplingParams
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.entrypoints.action.cosmos3 import (
     build_cosmos3_action_sampling_params,
     cosmos3_action_metadata,
+)
+from sglang.multimodal_gen.runtime.entrypoints.action.gr00t_n15 import (
+    gr00t_n15_action_metadata,
 )
 from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
 from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
@@ -97,7 +103,22 @@ def _decode_tensor_payload(payload: dict[str, Any]) -> Any:
     return array
 
 
+# Observation keys whose JSON form may be a {values|data, dtype, shape} tensor.
+_TENSOR_OBSERVATION_KEYS = (
+    "state",
+    "noise",
+    "step_noise",
+    "pixel_values",
+    "input_ids",
+    "attention_mask",
+    "state_mask",
+    "embodiment_id",
+)
+
+
 def _normalize_image_value(value: Any) -> Any:
+    if isinstance(value, (list, tuple)) and value and isinstance(value[0], dict):
+        return [_normalize_image_value(item) for item in value]
     if not isinstance(value, dict):
         return value
     if "b64_json" in value or "base64" in value:
@@ -122,18 +143,10 @@ def _normalize_observation(observation: dict[str, Any]) -> dict[str, Any]:
                 if isinstance(value, (list, tuple))
                 else _normalize_image_value(value)
             )
-    state = normalized.get("state")
-    if isinstance(state, dict):
-        normalized["state"] = _decode_tensor_payload(state)
-    observation_state = normalized.get("observation.state")
-    if isinstance(observation_state, dict):
-        normalized["observation.state"] = _decode_tensor_payload(observation_state)
-    noise = normalized.get("noise")
-    if isinstance(noise, dict):
-        normalized["noise"] = _decode_tensor_payload(noise)
-    observation_noise = normalized.get("observation.noise")
-    if isinstance(observation_noise, dict):
-        normalized["observation.noise"] = _decode_tensor_payload(observation_noise)
+    for key in _TENSOR_OBSERVATION_KEYS:
+        for name in (key, f"observation.{key}"):
+            if isinstance(normalized.get(name), dict):
+                normalized[name] = _decode_tensor_payload(normalized[name])
     return normalized
 
 
@@ -158,6 +171,8 @@ def action_metadata(server_args: ServerArgs) -> dict[str, Any]:
     pipeline_config = server_args.pipeline_config
     if isinstance(pipeline_config, Cosmos3Config):
         return cosmos3_action_metadata(server_args)
+    if isinstance(pipeline_config, GR00TN15PipelineConfig):
+        return gr00t_n15_action_metadata(server_args)
 
     policy_family = getattr(
         pipeline_config,
@@ -253,8 +268,9 @@ def _action_request_to_observation(payload: dict[str, Any]) -> dict[str, Any]:
         observation["images"] = input_payload["images"]
     if "state" in input_payload:
         observation["state"] = input_payload["state"]
-    if "noise" in input_payload:
-        observation["noise"] = input_payload["noise"]
+    for name in ("noise", "step_noise"):
+        if name in input_payload:
+            observation[name] = input_payload[name]
     for name in ("image", "image_path", "input_reference", "video", "video_path"):
         if name in input_payload:
             observation[name] = input_payload[name]
@@ -387,6 +403,11 @@ def _build_action_model_sampling_params(
         "enable_prefix_cache": _runtime_bool(prefix_cache, True),
         "enable_cuda_graph": _runtime_bool(cuda_graph, True),
     }
+    for name in sampling_params_cls.request_fields:
+        if name in parameters:
+            sampling_kwargs[name] = parameters[name]
+        elif observation.get(name) is not None:
+            sampling_kwargs[name] = observation[name]
     supported_fields = _sampling_params_field_names(sampling_params_cls)
     sp = sampling_params_cls(
         **{
@@ -457,6 +478,7 @@ def action_generation_response(
             f"{tuple(action_array.shape)}"
         )
 
+    extras = output.get("extras") or {}
     data = []
     for input_index, action_values in enumerate(action_array):
         action_shape = list(action_values.shape)
@@ -471,14 +493,18 @@ def action_generation_response(
         for name in ("action_mode", "domain_id", "raw_action_dim"):
             if output.get(name) is not None:
                 action[name] = output[name]
-        data.append(
-            {
-                "index": input_index,
-                "input_index": input_index,
-                "candidate_index": 0,
-                "action": action,
-            }
-        )
+        record = {
+            "index": input_index,
+            "input_index": input_index,
+            "candidate_index": 0,
+            "action": action,
+        }
+        for name, values in extras.items():
+            value = values[input_index]
+            if isinstance(value, (np.ndarray, np.generic)) and not preserve_numpy:
+                value = value.tolist()
+            record[name] = value
+        data.append(record)
 
     action_shape = data[0]["action"]["shape"]
 

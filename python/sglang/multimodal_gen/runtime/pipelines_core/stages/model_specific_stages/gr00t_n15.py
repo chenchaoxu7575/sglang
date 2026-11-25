@@ -1,0 +1,163 @@
+# SPDX-License-Identifier: Apache-2.0
+"""GR00T N1.5 prefix / denoise / postprocess stages.
+
+Observation preprocessing reuses `VLAObservationPreprocessStage`. The request's
+N observations stay one batch end to end; there is no grouping across requests.
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Any, Callable
+
+import numpy as np
+import torch
+
+from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
+from sglang.multimodal_gen.runtime.models.vlas.gr00t_n15_policy import (
+    GR00TN15ActionResult,
+    GR00TN15PolicyModel,
+    GR00TN15SdeConfig,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
+    OutputBatch,
+    Req,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.gr00t_n15_preprocess import (
+    GR00TN15ActionDecoder,
+    libero_env_action,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.vla import (
+    synchronize_vla_action_tensor,
+    vla_options,
+    vla_output_batch,
+    vla_state,
+    vla_timings,
+)
+from sglang.multimodal_gen.runtime.server_args import ServerArgs
+
+# Embodiment -> env action conversion applied for action_space="env".
+ENV_ACTION_CONVERTERS: dict[str, Callable[..., np.ndarray]] = {
+    "libero_franka": libero_env_action,
+}
+
+
+class GR00TN15PrefixStage(PipelineStage):
+    def __init__(self, policy_model: GR00TN15PolicyModel):
+        super().__init__()
+        self.policy_model = policy_model
+
+    @property
+    def role_affinity(self) -> RoleType:
+        return RoleType.ENCODER
+
+    def forward(self, batch: Req, server_args: ServerArgs) -> Req:
+        start = time.perf_counter()
+        state = vla_state(batch)
+        state["prefix_context"] = self.policy_model.encode_prefix(
+            state["observation_batch"]
+        )
+        state["cache"] = {"hit": False, "scope": "request", "mode": "disabled"}
+        vla_timings(batch)["prefix_ms"] = (time.perf_counter() - start) * 1000
+        return batch
+
+
+class GR00TN15DenoiseStage(PipelineStage):
+    def __init__(self, policy_model: GR00TN15PolicyModel):
+        super().__init__()
+        self.policy_model = policy_model
+
+    @property
+    def role_affinity(self) -> RoleType:
+        return RoleType.DENOISER
+
+    def forward(self, batch: Req, server_args: ServerArgs) -> Req:
+        start = time.perf_counter()
+        state = vla_state(batch)
+        options = vla_options(batch)
+        observation = state["observation_batch"]
+        sde = options.get("sde")
+        compute_value = bool(options.get("return_value"))
+        if compute_value and self.policy_model.core.action_head.value_head is None:
+            raise ValueError(
+                "return_value needs a value head; set value_head_path in the "
+                "pipeline config"
+            )
+        generator = None
+        if options.get("noise_seed") is not None:
+            generator = torch.Generator(device=self.policy_model.device).manual_seed(
+                options["noise_seed"]
+            )
+        result = self.policy_model.sample_actions(
+            state["prefix_context"],
+            noise=observation.noise,
+            step_noise=observation.step_noise,
+            num_steps=batch.num_inference_steps,
+            sde=GR00TN15SdeConfig(**sde) if sde else None,
+            generator=generator,
+            compute_value=compute_value,
+        )
+        synchronize_vla_action_tensor(result.actions)
+        state["action_result"] = result
+        vla_timings(batch)["action_denoise_ms"] = (time.perf_counter() - start) * 1000
+        return batch
+
+
+def _to_output(array: torch.Tensor | np.ndarray, output_format: str) -> Any:
+    if isinstance(array, torch.Tensor):
+        array = array.detach().float().cpu().numpy()
+    array = np.ascontiguousarray(array, dtype=np.float32)
+    return array if output_format == "numpy" else array.tolist()
+
+
+class GR00TN15PostprocessStage(PipelineStage):
+    def __init__(self, decoder: GR00TN15ActionDecoder, *, embodiment_tag: str):
+        super().__init__()
+        self.decoder = decoder
+        self.embodiment_tag = embodiment_tag
+
+    @property
+    def role_affinity(self) -> RoleType:
+        return RoleType.DENOISER
+
+    def decode_actions(
+        self, normalized: torch.Tensor, *, action_space: str, chunk: int
+    ) -> torch.Tensor | np.ndarray:
+        """[N, horizon, action_dim] normalized -> [N, chunk, D] in `action_space`."""
+        if action_space == "normalized":
+            return normalized[:, :chunk].float()
+        raw = self.decoder.concat(self.decoder.decode(normalized))
+        if action_space == "raw":
+            return raw[:, :chunk]
+        converter = ENV_ACTION_CONVERTERS.get(self.embodiment_tag)
+        if converter is None:
+            raise ValueError(
+                f"action_space='env' has no converter for {self.embodiment_tag!r}"
+            )
+        return converter(raw, chunk_size=chunk)
+
+    def forward(self, batch: Req, server_args: ServerArgs) -> OutputBatch:
+        start = time.perf_counter()
+        options = vla_options(batch)
+        result: GR00TN15ActionResult = vla_state(batch)["action_result"]
+        output_format = str(options.get("output_format") or "list")
+        action_space = str(options.get("action_space") or "raw")
+        chunk = options.get("action_chunk") or result.actions.shape[1]
+        actions = self.decode_actions(
+            result.actions, action_space=action_space, chunk=chunk
+        )
+        extras = {}
+        if options.get("return_chains"):
+            extras["chains"] = _to_output(result.chains, output_format)
+        if options.get("return_log_probs"):
+            extras["log_probs"] = _to_output(result.log_probs, output_format)
+        if options.get("return_value"):
+            extras["value"] = _to_output(result.value, output_format)
+        return vla_output_batch(
+            batch,
+            _to_output(actions, output_format),
+            postprocess_start=start,
+            parameters={"action_space": action_space, "action_chunk": chunk},
+            extras=extras,
+        )

@@ -12,31 +12,71 @@ from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config impo
     ModelDeploymentConfig,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.gr00t_n15_preprocess import (
+    EMBODIMENT_LAYOUTS,
     GR00TN15ProcessorConfig,
 )
 
 _DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
 
+# "rlinf": bitwise RLinf HF rollout numerics (pad to max_seq_len, bf16 RoPE
+# inv_freq, RLinf Euler form, bf16 state round trip). "official" (Isaac-GR00T
+# Gr00tPolicy numerics) is reserved and not implemented yet.
+NUMERICS_PROFILES = ("rlinf",)
+
 
 # Dataclass because PipelineConfig is one; new standalone containers use msgspec.
 @dataclass
 class GR00TN15PipelineConfig(PipelineConfig):
-    """NVIDIA GR00T N1.5 (Eagle 2.5 + flow-matching DiT) action policies."""
+    """NVIDIA GR00T N1.5 (Eagle 2.5 + flow-matching DiT) action policies.
+
+    Batch contract: one request carries the N observations of one env step and
+    runs as exactly that batch. Outputs depend on batch composition (batch-level
+    left padding, unmasked pad tokens), so requests are never merged.
+    """
 
     task_type: ModelTaskType = ModelTaskType.VLA_ACTION
     should_use_guidance: bool = False
     enable_autocast: bool = False
 
+    policy_family: str = "gr00t_n15"
+    numerics_profile: str = "rlinf"
     embodiment_tag: str = "libero_franka"
     # RLinf rl_head_config.padding_value; pad tokens reach the unmasked action head.
     max_seq_len: int = 570
     default_num_inference_steps: int = 4
+    # Model output layout ([B, action_horizon, action_dim], normalized, zero padded).
+    action_horizon: int = 16
+    action_dim: int = 32
     # Eagle 2.5 tokenizer dir; see resolve_tokenizer_path for the fallbacks.
     tokenizer_path: str | None = None
     # RLinf critic head weights when the checkpoint has none.
     value_head_path: str | None = None
-    state_bf16_roundtrip: bool = True
     materialize_dtype: str = "bf16"
+
+    def __post_init__(self) -> None:
+        self._validate_gr00t_config()
+
+    def check_pipeline_config(self) -> None:
+        super().check_pipeline_config()
+        self._validate_gr00t_config()
+
+    def _validate_gr00t_config(self) -> None:
+        if self.numerics_profile not in NUMERICS_PROFILES:
+            raise ValueError(
+                f"GR00T N1.5 numerics_profile must be one of {NUMERICS_PROFILES}, "
+                f"got {self.numerics_profile!r}"
+            )
+        if self.embodiment_tag not in EMBODIMENT_LAYOUTS:
+            raise ValueError(
+                f"No GR00T N1.5 key layout for embodiment {self.embodiment_tag!r}; "
+                f"known: {sorted(EMBODIMENT_LAYOUTS)}"
+            )
+        if self.materialize_dtype not in _DTYPES:
+            raise ValueError(f"materialize_dtype must be one of {sorted(_DTYPES)}")
+
+    @property
+    def image_keys(self) -> tuple[str, ...]:
+        return EMBODIMENT_LAYOUTS[self.embodiment_tag].video_keys
 
     def torch_dtype(self) -> torch.dtype:
         return _DTYPES[self.materialize_dtype]
@@ -45,14 +85,20 @@ class GR00TN15PipelineConfig(PipelineConfig):
         return GR00TN15ProcessorConfig(
             embodiment_tag=self.embodiment_tag,
             max_seq_len=self.max_seq_len,
+            action_horizon=self.action_horizon,
+            action_dim=self.action_dim,
             num_inference_steps=self.default_num_inference_steps,
-            state_bf16_roundtrip=self.state_bf16_roundtrip,
+            state_bf16_roundtrip=self.numerics_profile == "rlinf",
         )
 
     def supports_dynamic_batching(self) -> bool:
-        # Batch-level left padding changes every sample's pad positions, which
-        # the unmasked action head sees; batching is not output-invariant.
         return False
+
+    def supports_disaggregation(self) -> bool:
+        return False
+
+    def estimate_request_cost(self, batch) -> float:
+        return float(self.action_horizon * self.action_dim * batch.num_inference_steps)
 
     def get_model_deployment_config(self) -> ModelDeploymentConfig:
         return ModelDeploymentConfig()
