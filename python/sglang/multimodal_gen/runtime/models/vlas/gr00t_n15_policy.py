@@ -28,16 +28,15 @@ from sglang.multimodal_gen.runtime.models.vlas.gr00t_n15_core import (
     checkpoint_has_value_head,
     load_core_weights,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.gr00t_n15_preprocess import (
+    QWEN3_TOKENIZER_ID,
+    GR00TN15Observation,
+)
 
 if TYPE_CHECKING:
     from sglang.multimodal_gen.configs.pipeline_configs.gr00t_n15 import (
         GR00TN15PipelineConfig,
     )
-    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.gr00t_n15_preprocess import (
-        GR00TN15Observation,
-    )
-
-SDE_METHODS = ("flow_sde", "flow_cps")
 
 
 class GR00TN15Context(msgspec.Struct, kw_only=True):
@@ -65,7 +64,9 @@ class GR00TN15ActionResult(msgspec.Struct, kw_only=True):
     value: torch.Tensor | None  # [B]
 
 
-def timestep_bucket(step: int, *, num_steps: int, buckets: int, batch_size: int) -> torch.Tensor:
+def timestep_bucket(
+    step: int, *, num_steps: int, buckets: int, batch_size: int
+) -> torch.Tensor:
     """RLinf `(idx / num_steps * buckets).to(int64)`, computed on CPU as upstream."""
     idx = torch.tensor(step).expand(batch_size)
     return ((idx / float(num_steps)) * buckets).to(torch.int64)
@@ -127,39 +128,37 @@ def gaussian_log_prob(
     """RLinf `get_logprob_norm` (non-safe branch); sigma == 0 gives 0."""
     mask = sigma == 0
     sigma_safe = torch.where(mask, torch.ones_like(sigma), sigma)
-    constant = -torch.log(sigma_safe) - 0.5 * torch.log(2 * torch.pi * torch.ones_like(sample))
+    constant = -torch.log(sigma_safe) - 0.5 * torch.log(
+        2 * torch.pi * torch.ones_like(sample)
+    )
     exponent = -0.5 * torch.pow((sample - mu) / sigma_safe, 2)
     return torch.where(mask, torch.zeros_like(constant), constant + exponent)
 
 
-def resolve_tokenizer_path(model_path: str | Path, explicit: str | None) -> Path:
-    """Eagle tokenizer dir: explicit path, a copy inside the checkpoint, or the gr00t package.
-
-    The gr00t package is only located on disk, never imported.
-    """
-    candidates: list[Path] = []
+def resolve_tokenizer_path(model_path: str | Path, explicit: str | None) -> str:
+    """Explicit path or hub id, else a tokenizer copy inside the checkpoint, else
+    the installed gr00t package's Eagle dir (located on disk, never imported),
+    else the Qwen3 hub tokenizer, which equals Eagle's once its tokens are added."""
     if explicit:
-        candidates.append(Path(explicit))
+        return explicit
     model_dir = Path(model_path)
-    candidates += [model_dir / "eagle2_hg_model", model_dir / "tokenizer"]
+    candidates = [model_dir / "eagle2_hg_model", model_dir / "tokenizer"]
     spec = importlib.util.find_spec("gr00t")
     if spec is not None and spec.submodule_search_locations:
         for root in spec.submodule_search_locations:
             candidates.append(Path(root) / "model" / "backbone" / "eagle2_hg_model")
     for path in candidates:
         if (path / "tokenizer_config.json").is_file():
-            return path
-    raise FileNotFoundError(
-        "GR00T N1.5 needs the Eagle 2.5 tokenizer files (vocab.json, merges.txt, "
-        "tokenizer_config.json, added_tokens.json); set tokenizer_path or copy them "
-        f"to {model_dir / 'eagle2_hg_model'}. Searched: {[str(p) for p in candidates]}"
-    )
+            return str(path)
+    return QWEN3_TOKENIZER_ID
 
 
 class GR00TN15PolicyModel:
     """Runtime wrapper; owns the core network and the sampling loop."""
 
-    def __init__(self, core: GR00TN15CoreModel, *, model_path: str, device: torch.device):
+    def __init__(
+        self, core: GR00TN15CoreModel, *, model_path: str, device: torch.device
+    ):
         self.core = core
         self.cfg = core.cfg
         self.model_path = model_path
@@ -285,13 +284,18 @@ class GR00TN15PolicyModel:
                 batch_size=batch,
             ).to(self.device)
             v_t = self.denoise_step(context, x_t, timestep)
-            mean, std = flow_step_mean_std(x_t, v_t, step=step, num_steps=num_steps, sde=sde)
+            mean, std = flow_step_mean_std(
+                x_t, v_t, step=step, num_steps=num_steps, sde=sde
+            )
             if sde is not None and step in sde.sde_steps:
                 eps = (
                     step_noise[:, step].to(self.device, dtype=self.dtype)
                     if step_noise is not None
                     else torch.randn(
-                        x_t.shape, generator=generator, device=self.device, dtype=self.dtype
+                        x_t.shape,
+                        generator=generator,
+                        device=self.device,
+                        dtype=self.dtype,
                     )
                 )
                 x_t = mean + eps * std

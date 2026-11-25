@@ -88,19 +88,32 @@ def _raw_request(dumps: Path, ref: dict) -> dict:
         "images": {"image": obs["main_images"], "wrist_image": obs["wrist_images"]},
         "state": obs["states"],
         "noise": ref["noise_init"].float(),
-        "step_noise": torch.stack([ref[f"noise_step_{i}"] for i in range(4)], 1).float(),
+        "step_noise": torch.stack(
+            [ref[f"noise_step_{i}"] for i in range(4)], 1
+        ).float(),
     }
 
 
 def _preprocessed_request(ref: dict) -> dict:
-    keys = ("pixel_values", "input_ids", "attention_mask", "state", "state_mask", "embodiment_id")
+    keys = (
+        "pixel_values",
+        "input_ids",
+        "attention_mask",
+        "state",
+        "state_mask",
+        "embodiment_id",
+    )
     request = {k: ref[k] for k in keys}
     request["noise"] = ref["noise_init"].float()
-    request["step_noise"] = torch.stack([ref[f"noise_step_{i}"] for i in range(4)], 1).float()
+    request["step_noise"] = torch.stack(
+        [ref[f"noise_step_{i}"] for i in range(4)], 1
+    ).float()
     return request
 
 
-def run_model(policy, decoder, observation, *, chunk_size: int, with_value: bool) -> dict:
+def run_model(
+    policy, decoder, observation, *, chunk_size: int, with_value: bool
+) -> dict:
     context = policy.encode_prefix(observation)
     result = policy.sample_actions(
         context,
@@ -141,7 +154,9 @@ def run_model(policy, decoder, observation, *, chunk_size: int, with_value: bool
 
 
 @torch.no_grad()
-def run_isolated(policy, decoder, ref: dict, *, chunk_size: int, with_value: bool) -> dict:
+def run_isolated(
+    policy, decoder, ref: dict, *, chunk_size: int, with_value: bool
+) -> dict:
     """Each stage consumes the reference's input to that stage."""
     core, dev, dt = policy.core, policy.device, policy.dtype
     emb = ref["embodiment_id"].to(dev)
@@ -213,8 +228,10 @@ def _ref_vs_ref(names, bf16, fp32) -> dict:
 
 def _print(title: str, rows: dict, ref_rows: dict) -> None:
     print(f"\n== {title} ==")
-    print(f"{'tensor':30s} {'ours-bf16 max_abs':>18s} {'rel':>9s} {'exact':>5s} "
-          f"{'ours-fp32 max_abs':>18s} {'rel':>9s} {'bf16-fp32 max_abs':>18s} {'rel':>9s}")
+    print(
+        f"{'tensor':30s} {'ours-bf16 max_abs':>18s} {'rel':>9s} {'exact':>5s} "
+        f"{'ours-fp32 max_abs':>18s} {'rel':>9s} {'bf16-fp32 max_abs':>18s} {'rel':>9s}"
+    )
     for name, row in rows.items():
         b = row.get("vs_ref_bf16", {})
         f = row.get("vs_ref_fp32", {})
@@ -224,16 +241,20 @@ def _print(title: str, rows: dict, ref_rows: dict) -> None:
             v = d.get(key)
             return f"{v:{width}.3e}" if isinstance(v, float) else f"{'-':>{width}s}"
 
-        print(f"{name:30s} {fmt(b, 'max_abs', 18)} {fmt(b, 'max_rel', 9)} "
-              f"{str(b.get('bit_exact', '-')):>5s} {fmt(f, 'max_abs', 18)} {fmt(f, 'max_rel', 9)} "
-              f"{fmt(r, 'max_abs', 18)} {fmt(r, 'max_rel', 9)}")
+        print(
+            f"{name:30s} {fmt(b, 'max_abs', 18)} {fmt(b, 'max_rel', 9)} "
+            f"{str(b.get('bit_exact', '-')):>5s} {fmt(f, 'max_abs', 18)} {fmt(f, 'max_rel', 9)} "
+            f"{fmt(r, 'max_abs', 18)} {fmt(r, 'max_rel', 9)}"
+        )
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", required=True)
     ap.add_argument("--dumps", required=True)
-    ap.add_argument("--value-head", default=None, help="value head safetensors (RLinf key names)")
+    ap.add_argument(
+        "--value-head", default=None, help="value head safetensors (RLinf key names)"
+    )
     ap.add_argument("--tokenizer", default=None, help="Eagle 2.5 tokenizer dir")
     ap.add_argument("--starts", default="raw,preprocessed,isolated")
     ap.add_argument("--device", default="cuda")
@@ -241,7 +262,9 @@ def main() -> None:
     args = ap.parse_args()
 
     dumps = Path(args.dumps)
-    load = lambda name: load_file(str(dumps / name)) if (dumps / name).exists() else {}  # noqa: E731
+    load = lambda name: (
+        load_file(str(dumps / name)) if (dumps / name).exists() else {}
+    )  # noqa: E731
     refs = {
         "ref_bf16": (load("ref_bf16.safetensors"), load("ref_bf16_extra.safetensors")),
         "ref_fp32": (load("ref_fp32.safetensors"), load("ref_fp32_extra.safetensors")),
@@ -264,11 +287,19 @@ def main() -> None:
     report = {}
     for start in args.starts.split(","):
         if start == "isolated":
-            ours = run_isolated(policy, decoder, ref, chunk_size=chunk, with_value=with_value)
+            ours = run_isolated(
+                policy, decoder, ref, chunk_size=chunk, with_value=with_value
+            )
         else:
-            request = _raw_request(dumps, ref) if start == "raw" else _preprocessed_request(ref)
+            request = (
+                _raw_request(dumps, ref)
+                if start == "raw"
+                else _preprocessed_request(ref)
+            )
             observation = preprocessor(request)
-            ours = run_model(policy, decoder, observation, chunk_size=chunk, with_value=with_value)
+            ours = run_model(
+                policy, decoder, observation, chunk_size=chunk, with_value=with_value
+            )
         rows = _table(ours, refs)
         ref_rows = _ref_vs_ref(ours.keys(), refs["ref_bf16"], refs["ref_fp32"])
         # value heads are re-initialized per dtype in RLinf, so fp32 value is not comparable.

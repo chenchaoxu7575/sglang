@@ -13,8 +13,7 @@ from __future__ import annotations
 import math
 from functools import lru_cache
 from pathlib import Path
-from types import ModuleType
-from typing import Iterable
+from typing import Callable, Iterable
 
 import msgspec
 import torch
@@ -116,14 +115,20 @@ class GR00TN15ArchConfig(msgspec.Struct, frozen=True, kw_only=True):
 # ===== Attention kernels =====
 
 
+class _FlashAttn2(msgspec.Struct, frozen=True):
+    flash_attn_func: Callable
+    flash_attn_varlen_func: Callable
+
+
 @lru_cache(maxsize=1)
-def _flash_attn() -> ModuleType | None:
+def _flash_attn() -> _FlashAttn2 | None:
     # HF runs SigLIP and Qwen3 with flash-attn 2; use the same kernel when present.
+    # flash-attn-4 installs a `flash_attn` namespace without these entry points.
     try:
-        import flash_attn
+        from flash_attn import flash_attn_func, flash_attn_varlen_func
     except ImportError:
         return None
-    return flash_attn
+    return _FlashAttn2(flash_attn_func, flash_attn_varlen_func)
 
 
 class UnpadInfo(msgspec.Struct, frozen=True):
@@ -355,7 +360,9 @@ def rope_cos_sin(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """[S, head_dim] cos/sin for positions arange(S), as Qwen3RotaryEmbedding computes them."""
     # inv_freq is built on CPU at HF module init; CPU and CUDA pow may differ by an ulp.
-    exponent = torch.arange(0, head_dim, 2, dtype=torch.int64).to(torch.float) / head_dim
+    exponent = (
+        torch.arange(0, head_dim, 2, dtype=torch.int64).to(torch.float) / head_dim
+    )
     # The HF reference casts the inv_freq buffer with model.to(bf16), so the
     # frequencies are bf16-rounded before the fp32 angle math; kept for parity.
     inv_freq = (1.0 / (theta**exponent)).to(dtype).to(device).float()
@@ -526,7 +533,12 @@ class _FeedForward(nn.Module):
         super().__init__()
         inner = dim * mult
         self.net = nn.ModuleList(
-            [_GeluTanhProj(dim, inner), nn.Identity(), nn.Linear(inner, dim), nn.Identity()]
+            [
+                _GeluTanhProj(dim, inner),
+                nn.Identity(),
+                nn.Linear(inner, dim),
+                nn.Identity(),
+            ]
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -674,9 +686,14 @@ class CrossAttentionDiT(nn.Module):
         context = encoder_hidden_states.contiguous()
         for idx, block in enumerate(self.transformer_blocks):
             self_attn = idx % 2 == 1 and self.interleave
-            x = block(x, temb=temb, encoder_hidden_states=None if self_attn else context)
+            x = block(
+                x, temb=temb, encoder_hidden_states=None if self_attn else context
+            )
         shift, scale = self.proj_out_1(F.silu(temb)).chunk(2, dim=1)
-        x = F.layer_norm(x, (self.inner,), eps=1e-6) * (1 + scale[:, None]) + shift[:, None]
+        x = (
+            F.layer_norm(x, (self.inner,), eps=1e-6) * (1 + scale[:, None])
+            + shift[:, None]
+        )
         return self.proj_out_2(x)
 
 
@@ -726,7 +743,9 @@ class _MultiEmbodimentActionEncoder(nn.Module):
     ) -> torch.Tensor:
         horizon = actions.shape[1]
         a_emb = self.W1(actions, cat_ids)
-        tau = action_time_sinusoid(timesteps.unsqueeze(1).expand(-1, horizon), self.hidden)
+        tau = action_time_sinusoid(
+            timesteps.unsqueeze(1).expand(-1, horizon), self.hidden
+        )
         x = torch.cat([a_emb, tau.to(dtype=a_emb.dtype)], dim=-1)
         x = self.W2(x, cat_ids)
         return self.W3(x * torch.sigmoid(x), cat_ids)
@@ -770,7 +789,9 @@ class FlowMatchingActionHead(nn.Module):
         self.vlln = (
             nn.LayerNorm(cfg.backbone_embedding_dim) if cfg.use_vlln else nn.Identity()
         )
-        self.vl_self_attention = _VLSelfAttention(cfg) if cfg.use_vlln else nn.Identity()
+        self.vl_self_attention = (
+            _VLSelfAttention(cfg) if cfg.use_vlln else nn.Identity()
+        )
         if cfg.add_pos_embed:
             self.position_embedding = nn.Embedding(
                 cfg.max_seq_len, cfg.input_embedding_dim
@@ -797,19 +818,25 @@ class FlowMatchingActionHead(nn.Module):
         action_features = self.action_encoder(x_t, timestep, embodiment_id)
         if self.cfg.add_pos_embed:
             horizon = action_features.shape[1]
-            action_features = action_features + self.position_embedding.weight[:horizon][None]
+            action_features = (
+                action_features + self.position_embedding.weight[:horizon][None]
+            )
         future = self.future_tokens.weight.unsqueeze(0).expand(vl_embs.shape[0], -1, -1)
         sa_embs = torch.cat((state_features, future, action_features), dim=1)
         out = self.model(sa_embs, vl_embs, timestep)
         # RLinf slices before decoding; gr00t get_action decodes all tokens first.
         return self.action_decoder(out[:, -self.cfg.action_horizon :], embodiment_id)
 
-    def value(self, vl_embs: torch.Tensor, state_features: torch.Tensor) -> torch.Tensor:
+    def value(
+        self, vl_embs: torch.Tensor, state_features: torch.Tensor
+    ) -> torch.Tensor:
         """RLinf `get_value` in mean_token mode: mean over all (incl. padded) tokens."""
         if self.value_head is None:
             raise RuntimeError("GR00T N1.5 value head was not loaded")
         pooled = vl_embs.mean(dim=1)
-        features = torch.cat((pooled, state_features.reshape(vl_embs.shape[0], -1)), dim=1)
+        features = torch.cat(
+            (pooled, state_features.reshape(vl_embs.shape[0], -1)), dim=1
+        )
         return self.value_head(features)[:, 0]
 
 
@@ -914,7 +941,9 @@ def load_core_weights(
                 loaded.add(name)
     missing = sorted(set(params) - loaded)
     if strict and missing:
-        raise ValueError(f"GR00T N1.5 checkpoint is missing {len(missing)} tensors: {missing[:8]}")
+        raise ValueError(
+            f"GR00T N1.5 checkpoint is missing {len(missing)} tensors: {missing[:8]}"
+        )
     return missing
 
 

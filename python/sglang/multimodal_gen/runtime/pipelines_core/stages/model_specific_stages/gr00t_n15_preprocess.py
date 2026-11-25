@@ -27,6 +27,23 @@ IMG_CONTEXT_TOKEN = "<IMG_CONTEXT>"
 IMG_START_TOKEN = "<img>"
 IMG_END_TOKEN = "</img>"
 SYSTEM_PROMPT = "You are a helpful assistant."
+# Eagle 2.5 tokenizer = Qwen3 tokenizer + these tokens at ids 151669..151679, in order.
+QWEN3_TOKENIZER_ID = "Qwen/Qwen3-1.7B"
+EAGLE_EXTRA_TOKENS = (
+    "<IMG_CONTEXT>",
+    "<img>",
+    "</img>",
+    "<box>",
+    "</box>",
+    "<quad>",
+    "</quad>",
+    "<ref>",
+    "</ref>",
+    "<interval>",
+    "</interval>",
+)
+IMG_CONTEXT_TOKEN_ID = 151669
+PAD_TOKEN_ID = 151643
 
 # Projector index per embodiment tag, as RLinf N1.5 checkpoints were trained.
 EMBODIMENT_TAG_TO_ID: dict[str, int] = {
@@ -151,20 +168,26 @@ def load_embodiment_stats(
     )
 
 
-def normalize(x: torch.Tensor, mode: str, stats: dict[str, torch.Tensor]) -> torch.Tensor:
+def normalize(
+    x: torch.Tensor, mode: str, stats: dict[str, torch.Tensor]
+) -> torch.Tensor:
     """gr00t `Normalizer.forward`, same op order and dtype handling."""
     if mode == "min_max":
         low, high = stats["min"].to(x.dtype), stats["max"].to(x.dtype)
         mask = low != high
         out = torch.zeros_like(x)
-        out[..., mask] = (x[..., mask] - low[..., mask]) / (high[..., mask] - low[..., mask])
+        out[..., mask] = (x[..., mask] - low[..., mask]) / (
+            high[..., mask] - low[..., mask]
+        )
         out[..., mask] = 2 * out[..., mask] - 1
         return out
     if mode == "q99":
         low, high = stats["q01"].to(x.dtype), stats["q99"].to(x.dtype)
         mask = low != high
         out = torch.zeros_like(x)
-        out[..., mask] = (x[..., mask] - low[..., mask]) / (high[..., mask] - low[..., mask])
+        out[..., mask] = (x[..., mask] - low[..., mask]) / (
+            high[..., mask] - low[..., mask]
+        )
         out[..., mask] = 2 * out[..., mask] - 1
         out[..., ~mask] = x[..., ~mask]
         return torch.clamp(out, -1, 1)
@@ -180,7 +203,9 @@ def normalize(x: torch.Tensor, mode: str, stats: dict[str, torch.Tensor]) -> tor
     raise ValueError(f"Unsupported normalization mode {mode!r}")
 
 
-def unnormalize(x: torch.Tensor, mode: str, stats: dict[str, torch.Tensor]) -> torch.Tensor:
+def unnormalize(
+    x: torch.Tensor, mode: str, stats: dict[str, torch.Tensor]
+) -> torch.Tensor:
     """gr00t `Normalizer.inverse`."""
     if mode == "min_max":
         low, high = stats["min"].to(x.dtype), stats["max"].to(x.dtype)
@@ -195,7 +220,9 @@ def unnormalize(x: torch.Tensor, mode: str, stats: dict[str, torch.Tensor]) -> t
     raise ValueError(f"Unsupported normalization mode {mode!r}")
 
 
-def eagle_frames(frames: torch.Tensor, *, crop_scale: float, image_size: int) -> torch.Tensor:
+def eagle_frames(
+    frames: torch.Tensor, *, crop_scale: float, image_size: int
+) -> torch.Tensor:
     """[N, 3, H, W] uint8 -> [N, 3, S, S] uint8 via gr00t eval video legs.
 
     VideoToTensor (/255 fp32), VideoCrop eval (center crop at int(H*scale)),
@@ -207,7 +234,9 @@ def eagle_frames(frames: torch.Tensor, *, crop_scale: float, image_size: int) ->
     _, _, height, width = frames.shape
     flat = frames.cpu().to(torch.float32) / 255.0
     if crop_scale < 1.0:
-        flat = TVF.center_crop(flat, [int(height * crop_scale), int(width * crop_scale)])
+        flat = TVF.center_crop(
+            flat, [int(height * crop_scale), int(width * crop_scale)]
+        )
     flat = TVF.resize(
         flat,
         [image_size, image_size],
@@ -235,15 +264,41 @@ def build_prompt(task: str, *, num_images: int, tokens_per_image: int) -> str:
     )
 
 
+def load_eagle_tokenizer(path_or_id: str | Path):
+    """Eagle 2.5 tokenizer from an Eagle dir or a plain Qwen3 tokenizer (tokens added)."""
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(str(path_or_id))
+    vocab = tokenizer.get_vocab()
+    missing = [tok for tok in EAGLE_EXTRA_TOKENS if tok not in vocab]
+    if missing:
+        tokenizer.add_tokens(missing, special_tokens=True)
+    ids = tokenizer.convert_tokens_to_ids(list(EAGLE_EXTRA_TOKENS))
+    expected = list(
+        range(IMG_CONTEXT_TOKEN_ID, IMG_CONTEXT_TOKEN_ID + len(EAGLE_EXTRA_TOKENS))
+    )
+    if ids != expected or tokenizer.pad_token_id != PAD_TOKEN_ID:
+        raise ValueError(
+            f"{path_or_id} is not an Eagle 2.5 / Qwen3 tokenizer: extra token ids {ids}, "
+            f"pad id {tokenizer.pad_token_id}"
+        )
+    tokenizer.padding_side = "left"
+    return tokenizer
+
+
 def _as_frames(value: Any, batch_size: int) -> torch.Tensor:
     """Camera frames as [B, 3, H, W] uint8; accepts HWC/CHW, batched or not."""
-    tensor = torch.as_tensor(np.asarray(value) if not isinstance(value, torch.Tensor) else value)
+    tensor = torch.as_tensor(
+        np.asarray(value) if not isinstance(value, torch.Tensor) else value
+    )
     if tensor.dtype != torch.uint8:
         raise ValueError(f"GR00T N1.5 expects uint8 frames, got {tensor.dtype}")
     if tensor.ndim == 3:
         tensor = tensor.unsqueeze(0)
     if tensor.ndim != 4 or tensor.shape[0] != batch_size:
-        raise ValueError(f"Expected {batch_size} frames per camera, got shape {tuple(tensor.shape)}")
+        raise ValueError(
+            f"Expected {batch_size} frames per camera, got shape {tuple(tensor.shape)}"
+        )
     if tensor.shape[-1] == 3:
         tensor = tensor.permute(0, 3, 1, 2)
     elif tensor.shape[1] != 3:
@@ -266,23 +321,22 @@ class GR00TN15Preprocessor:
         config: GR00TN15ProcessorConfig,
         *,
         model_path: str | Path,
-        tokenizer_path: str | Path,
+        tokenizer_path: str | Path = QWEN3_TOKENIZER_ID,
     ):
-        from transformers import AutoTokenizer
-
         self.config = config
         self.layout, self.state_stats, self.action_stats = load_embodiment_stats(
             model_path, config.embodiment_tag
         )
         self.embodiment_id = EMBODIMENT_TAG_TO_ID[config.embodiment_tag]
-        self.tokenizer = AutoTokenizer.from_pretrained(str(tokenizer_path))
-        self.tokenizer.padding_side = "left"
+        self.tokenizer = load_eagle_tokenizer(tokenizer_path)
 
     def __call__(self, raw: dict[str, Any]) -> GR00TN15Observation:
         if raw.get("input_ids") is not None:
             return self._from_preprocessed(raw)
         prompts = raw.get("prompt", "")
-        prompts = [str(p) for p in prompts] if isinstance(prompts, list) else [str(prompts)]
+        prompts = (
+            [str(p) for p in prompts] if isinstance(prompts, list) else [str(prompts)]
+        )
         batch_size = len(prompts)
         pixel_values = self._pixels(raw["images"], batch_size)
         input_ids, attention_mask = self._tokenize(prompts)
@@ -294,7 +348,9 @@ class GR00TN15Preprocessor:
             attention_mask=attention_mask,
             state=state,
             state_mask=state_mask,
-            embodiment_id=torch.full((batch_size,), self.embodiment_id, dtype=torch.long),
+            embodiment_id=torch.full(
+                (batch_size,), self.embodiment_id, dtype=torch.long
+            ),
             noise=self._noise(raw.get("noise"), batch_size),
             step_noise=self._step_noise(raw.get("step_noise"), batch_size),
             batch_size=batch_size,
@@ -307,7 +363,8 @@ class GR00TN15Preprocessor:
             raise ValueError(f"GR00T N1.5 request is missing cameras {missing}")
         # [B, V, 3, H, W] -> sample-major [B * V, 3, H, W].
         frames = torch.stack(
-            [_as_frames(images[key], batch_size) for key in self.layout.video_keys], dim=1
+            [_as_frames(images[key], batch_size) for key in self.layout.video_keys],
+            dim=1,
         )
         frames = eagle_frames(
             frames.flatten(0, 1),
@@ -345,16 +402,24 @@ class GR00TN15Preprocessor:
             state = state.to(torch.bfloat16).float()
         expected = sum(self.state_stats.dims)
         if state.shape[-1] != expected:
-            raise ValueError(f"GR00T N1.5 state must have {expected} dims, got {state.shape[-1]}")
+            raise ValueError(
+                f"GR00T N1.5 state must have {expected} dims, got {state.shape[-1]}"
+            )
         parts, offset = [], 0
         for key, dim, mode in zip(
             self.state_stats.keys, self.state_stats.dims, self.state_stats.modes
         ):
-            parts.append(normalize(state[..., offset : offset + dim], mode, self.state_stats.stats[key]))
+            parts.append(
+                normalize(
+                    state[..., offset : offset + dim], mode, self.state_stats.stats[key]
+                )
+            )
             offset += dim
         return torch.cat(parts, dim=-1)
 
-    def _state(self, raw_state: Any, batch_size: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def _state(
+        self, raw_state: Any, batch_size: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         max_dim = self.config.max_state_dim
         if raw_state is None:
             return (
@@ -376,7 +441,9 @@ class GR00TN15Preprocessor:
         tensor = _as_batch(noise, dtype=torch.float32, ndim=3)
         expected = (batch_size, self.config.action_horizon, self.config.action_dim)
         if tuple(tensor.shape) != expected:
-            raise ValueError(f"GR00T N1.5 noise must be {expected}, got {tuple(tensor.shape)}")
+            raise ValueError(
+                f"GR00T N1.5 noise must be {expected}, got {tuple(tensor.shape)}"
+            )
         return tensor
 
     def _step_noise(self, step_noise: Any, batch_size: int) -> torch.Tensor | None:
@@ -390,7 +457,9 @@ class GR00TN15Preprocessor:
             self.config.action_dim,
         )
         if tuple(tensor.shape) != expected:
-            raise ValueError(f"GR00T N1.5 step_noise must be {expected}, got {tuple(tensor.shape)}")
+            raise ValueError(
+                f"GR00T N1.5 step_noise must be {expected}, got {tuple(tensor.shape)}"
+            )
         return tensor
 
     def _from_preprocessed(self, raw: dict[str, Any]) -> GR00TN15Observation:
@@ -405,7 +474,11 @@ class GR00TN15Preprocessor:
         embodiment_id = raw.get("embodiment_id")
         prompts = raw.get("prompt") or [""] * batch_size
         return GR00TN15Observation(
-            prompt=[str(p) for p in prompts] if isinstance(prompts, list) else [str(prompts)],
+            prompt=(
+                [str(p) for p in prompts]
+                if isinstance(prompts, list)
+                else [str(prompts)]
+            ),
             pixel_values=pixel_values,
             input_ids=input_ids,
             attention_mask=_as_batch(raw["attention_mask"], dtype=torch.long, ndim=2),
@@ -442,7 +515,9 @@ class GR00TN15ActionDecoder:
         action = normalized.detach().float().cpu()
         out, offset = {}, 0
         for key, dim, mode in zip(self.stats.keys, self.stats.dims, self.stats.modes):
-            out[key] = unnormalize(action[..., offset : offset + dim], mode, self.stats.stats[key])
+            out[key] = unnormalize(
+                action[..., offset : offset + dim], mode, self.stats.stats[key]
+            )
             offset += dim
         return out
 
@@ -470,5 +545,6 @@ __all__ = [
     "eagle_frames",
     "eagle_pixel_values",
     "libero_env_action",
+    "load_eagle_tokenizer",
     "load_embodiment_stats",
 ]
