@@ -375,13 +375,35 @@ def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     return weight * hidden.to(input_dtype)
 
 
+def fused_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    """One-kernel RMSNorm (the kernels SGLang `RMSNorm.forward_cuda` uses).
+
+    Rounds once instead of twice (HF rounds before the weight multiply), so it
+    is not bitwise equal to `rms_norm`.
+    """
+    from sgl_kernel import rmsnorm
+
+    from sglang.kernels.ops.diffusion import triton_one_pass_rms_norm
+
+    x2d = x.reshape(-1, x.shape[-1])
+    if x2d.shape[-1] <= 128:
+        out = triton_one_pass_rms_norm(x2d, weight, eps)
+    else:
+        out = rmsnorm(x2d, weight, eps)
+    return out.view(x.shape)
+
+
 class _RMSNorm(nn.Module):
     def __init__(self, dim: int, eps: float):
         super().__init__()
         self.weight = nn.Parameter(torch.ones(dim))
         self.eps = eps
+        # Tier-2 switch, set by `configure_fast_kernels`.
+        self.fused = False
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.fused and x.is_cuda and x.dtype != torch.float32:
+            return fused_rms_norm(x, self.weight, self.eps)
         return rms_norm(x, self.weight, self.eps)
 
 
@@ -789,7 +811,11 @@ class CrossAttentionDiT(nn.Module):
 
 
 class CategoryWeights(msgspec.Struct, frozen=True):
-    """Weights of one `_CategorySpecificLinear` gathered for a batch: [B, in, out]."""
+    """Weights of one `_CategorySpecificLinear` for a batch of category ids.
+
+    `weight` is [B, in, out] (per-sample gather, bmm) or [in, out] when every
+    sample has the same category (one dense GEMM; tier 2, not bitwise equal).
+    """
 
     weight: torch.Tensor
     bias: torch.Tensor
@@ -801,7 +827,13 @@ class _CategorySpecificLinear(nn.Module):
         self.W = nn.Parameter(torch.empty(num_categories, input_dim, hidden_dim))
         self.b = nn.Parameter(torch.empty(num_categories, hidden_dim))
 
-    def gather(self, cat_ids: torch.Tensor) -> CategoryWeights:
+    def gather(
+        self, cat_ids: torch.Tensor, *, uniform_category: int | None = None
+    ) -> CategoryWeights:
+        if uniform_category is not None:
+            return CategoryWeights(
+                weight=self.W[uniform_category], bias=self.b[uniform_category]
+            )
         return CategoryWeights(
             weight=self.W[cat_ids], bias=self.b[cat_ids].unsqueeze(1)
         )
@@ -816,6 +848,8 @@ class _CategorySpecificLinear(nn.Module):
         """`weights` is `self.gather(cat_ids)` hoisted by the caller."""
         if weights is None:
             weights = self.gather(cat_ids)
+        if weights.weight.dim() == 2:
+            return torch.matmul(x, weights.weight) + weights.bias
         return torch.bmm(x, weights.weight) + weights.bias
 
 
@@ -825,8 +859,13 @@ class _CategorySpecificMLP(nn.Module):
         self.layer1 = _CategorySpecificLinear(num_categories, input_dim, hidden)
         self.layer2 = _CategorySpecificLinear(num_categories, hidden, output)
 
-    def gather(self, cat_ids: torch.Tensor) -> tuple[CategoryWeights, CategoryWeights]:
-        return tuple(layer.gather(cat_ids) for layer in (self.layer1, self.layer2))
+    def gather(
+        self, cat_ids: torch.Tensor, *, uniform_category: int | None = None
+    ) -> tuple[CategoryWeights, CategoryWeights]:
+        return tuple(
+            layer.gather(cat_ids, uniform_category=uniform_category)
+            for layer in (self.layer1, self.layer2)
+        )
 
     def forward(
         self,
@@ -871,9 +910,12 @@ class _MultiEmbodimentActionEncoder(nn.Module):
         return tau.to(dtype=dtype)
 
     def gather(
-        self, cat_ids: torch.Tensor
+        self, cat_ids: torch.Tensor, *, uniform_category: int | None = None
     ) -> tuple[CategoryWeights, CategoryWeights, CategoryWeights]:
-        return tuple(layer.gather(cat_ids) for layer in (self.W1, self.W2, self.W3))
+        return tuple(
+            layer.gather(cat_ids, uniform_category=uniform_category)
+            for layer in (self.W1, self.W2, self.W3)
+        )
 
     def forward(
         self,
@@ -960,14 +1002,23 @@ class FlowMatchingActionHead(nn.Module):
         )
 
     def prepare_denoise(
-        self, vl_embs: torch.Tensor, embodiment_id: torch.Tensor
+        self,
+        vl_embs: torch.Tensor,
+        embodiment_id: torch.Tensor,
+        *,
+        uniform_category: int | None = None,
     ) -> DenoisePlan:
         """Step-invariant inputs of `velocity`, computed once per request with the
-        same ops `velocity` would run each step (bitwise equal)."""
+        same ops `velocity` would run each step (bitwise equal unless
+        `uniform_category` selects the dense-GEMM path)."""
         return DenoisePlan(
             cross_kv=self.model.cross_kv(vl_embs),
-            encoder_weights=self.action_encoder.gather(embodiment_id),
-            decoder_weights=self.action_decoder.gather(embodiment_id),
+            encoder_weights=self.action_encoder.gather(
+                embodiment_id, uniform_category=uniform_category
+            ),
+            decoder_weights=self.action_decoder.gather(
+                embodiment_id, uniform_category=uniform_category
+            ),
         )
 
     def velocity(
@@ -1108,6 +1159,22 @@ class GR00TN15CoreModel(nn.Module):
         """[B, 1, max_state_dim] -> [B, 1, input_embedding_dim]."""
         return self.action_head.state_encoder(state, embodiment_id)
 
+    def compile_regions(self) -> list[nn.Module]:
+        """Per-layer modules for regional torch.compile (tier 2)."""
+        head = self.action_head
+        regions: list[nn.Module] = [*self.vision.encoder.layers, *self.llm.layers]
+        if isinstance(head.vl_self_attention, _VLSelfAttention):
+            regions += list(head.vl_self_attention.transformer_blocks)
+        regions += list(head.model.transformer_blocks)
+        return regions
+
+
+def configure_fast_kernels(model: GR00TN15CoreModel, *, fused_rms_norm: bool) -> None:
+    """Tier-2 kernel switches (bf16 rounding changes); off by default."""
+    for module in model.modules():
+        if isinstance(module, _RMSNorm):
+            module.fused = fused_rms_norm
+
 
 # ===== Checkpoint loading =====
 
@@ -1196,6 +1263,7 @@ __all__ = [
     "GR00TN15ArchConfig",
     "GR00TN15CoreModel",
     "build_core_model",
+    "configure_fast_kernels",
     "checkpoint_has_value_head",
     "load_core_weights",
     "map_checkpoint_key",

@@ -59,13 +59,19 @@ class GR00TN15PipelineConfig(PipelineConfig):
     with_value_head: bool = False
     materialize_dtype: str = "bf16"
 
-    # Speedups, bitwise equal to eager; see GR00TN15PerfConfig.
+    # Tier-1 speedups, bitwise equal to eager; see GR00TN15PerfConfig.
     hoist_invariants: bool = True
     enable_backbone_cuda_graph: bool = True
     backbone_cuda_graph_max_entries: int = 2
     backbone_cuda_graph_min_repeats: int = 2
     enable_action_cuda_graph: bool = True
     action_cuda_graph_max_entries: int = 4
+    # Tier-2 speedups: change bf16 rounding, so off for rollouts that must match
+    # an HF actor bit for bit.
+    enable_torch_compile: bool = False
+    torch_compile_mode: str = "max-autotune-no-cudagraphs"
+    enable_fused_rms_norm: bool = False
+    enable_uniform_embodiment_gemm: bool = False
 
     def __post_init__(self) -> None:
         self._validate_gr00t_config()
@@ -97,6 +103,10 @@ class GR00TN15PipelineConfig(PipelineConfig):
             backbone_cuda_graph_min_repeats=self.backbone_cuda_graph_min_repeats,
             action_cuda_graph=self.enable_action_cuda_graph,
             action_cuda_graph_max_entries=self.action_cuda_graph_max_entries,
+            torch_compile=self.enable_torch_compile,
+            torch_compile_mode=self.torch_compile_mode,
+            fused_rms_norm=self.enable_fused_rms_norm,
+            uniform_embodiment_gemm=self.enable_uniform_embodiment_gemm,
         )
 
     @property

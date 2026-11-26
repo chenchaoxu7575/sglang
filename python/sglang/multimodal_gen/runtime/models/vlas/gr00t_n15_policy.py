@@ -36,12 +36,14 @@ from sglang.multimodal_gen.runtime.models.vlas.gr00t_n15_core import (
     UnpadInfo,
     build_core_model,
     checkpoint_has_value_head,
+    configure_fast_kernels,
     load_core_weights,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.gr00t_n15_preprocess import (
     QWEN3_TOKENIZER_ID,
     GR00TN15Observation,
 )
+from sglang.multimodal_gen.runtime.utils.torch_compile import build_torch_compile_kwargs
 from sglang.multimodal_gen.runtime.vla.cuda_graph import VLATensorGraphRunner
 
 if TYPE_CHECKING:
@@ -53,12 +55,13 @@ if TYPE_CHECKING:
 class GR00TN15PerfConfig(msgspec.Struct, frozen=True, kw_only=True):
     """Inference speedups.
 
-    Every option keeps outputs bitwise equal to the eager path: step invariants
-    hoisted out of the denoise loop, host-built backbone inputs (no host syncs),
-    and CUDA graphs per exact input shape (no batch padding).
+    Tier 1 (on by default) keeps every output bitwise equal to the eager path:
+    step invariants hoisted out of the denoise loop, host-built backbone inputs
+    (no host syncs), and CUDA graphs per exact input shape (no batch padding).
+    Tier 2 (off by default) changes bf16 rounding.
     """
 
-    # The CUDA graphs need the hoisted (sync-free) path.
+    # Tier 1. The CUDA graphs need the hoisted (sync-free) path.
     hoist_invariants: bool = True
     backbone_cuda_graph: bool = True
     backbone_cuda_graph_max_entries: int = 2
@@ -67,6 +70,12 @@ class GR00TN15PerfConfig(msgspec.Struct, frozen=True, kw_only=True):
     backbone_cuda_graph_min_repeats: int = 2
     action_cuda_graph: bool = True
     action_cuda_graph_max_entries: int = 4
+    # Tier 2.
+    torch_compile: bool = False
+    torch_compile_mode: str = "max-autotune-no-cudagraphs"
+    fused_rms_norm: bool = False
+    # One dense GEMM instead of per-sample gather + bmm when all embodiment ids match.
+    uniform_embodiment_gemm: bool = False
 
     @classmethod
     def eager(cls) -> GR00TN15PerfConfig:
@@ -96,6 +105,8 @@ class GR00TN15Context(msgspec.Struct, kw_only=True):
     state_features: torch.Tensor  # [B, 1, input_embedding_dim]
     embodiment_id: torch.Tensor  # [B] int64
     backbone_features: torch.Tensor | None = None  # [B, S, backbone_dim], pre-vlln
+    # Shared embodiment id of the batch when the tier-2 dense-GEMM path applies.
+    uniform_category: int | None = None
 
 
 class GR00TN15SdeConfig(msgspec.Struct, frozen=True, kw_only=True):
@@ -326,6 +337,11 @@ class GR00TN15PolicyModel(nn.Module):
         self.dtype = core.mlp1.weight.dtype
         self.perf = GR00TN15PerfConfig() if perf is None else perf
         self.perf.validate()
+        configure_fast_kernels(core, fused_rms_norm=self.perf.fused_rms_norm)
+        if self.perf.torch_compile:
+            kwargs = build_torch_compile_kwargs(mode=self.perf.torch_compile_mode)
+            for region in core.compile_regions():
+                region.compile(**kwargs)
         on_cuda = device.type == "cuda"
         self._backbone_graphs = VLATensorGraphRunner(
             "GR00T N1.5 backbone",
@@ -441,6 +457,7 @@ class GR00TN15PolicyModel(nn.Module):
             state_features=state_features,
             embodiment_id=embodiment_id,
             backbone_features=backbone,
+            uniform_category=self._uniform_category(observation.embodiment_id),
         )
 
     def _encode_prefix_eager(
@@ -535,6 +552,12 @@ class GR00TN15PolicyModel(nn.Module):
         seen = self._backbone_sightings.get(signature, 0) + 1
         self._backbone_sightings[signature] = seen
         return seen >= self.perf.backbone_cuda_graph_min_repeats
+
+    def _uniform_category(self, embodiment_id: torch.Tensor) -> int | None:
+        if not self.perf.uniform_embodiment_gemm:
+            return None
+        ids = embodiment_id.cpu()
+        return int(ids[0]) if bool((ids == ids[0]).all()) else None
 
     @torch.no_grad()
     def denoise_step(
@@ -683,6 +706,7 @@ class GR00TN15PolicyModel(nn.Module):
                     vl_embs=vl_embs,
                     state_features=state_features,
                     embodiment_id=embodiment_id,
+                    uniform_category=context.uniform_category,
                 ),
                 x_t,
                 eps=step_eps,
@@ -709,6 +733,7 @@ class GR00TN15PolicyModel(nn.Module):
                 num_steps,
                 _sde_key(sde),
                 compute_value,
+                context.uniform_category,
             )
             # Static graph outputs are overwritten by the next replay.
             outputs = tuple(
@@ -746,7 +771,11 @@ class GR00TN15PolicyModel(nn.Module):
             plan = (
                 None
                 if tables is None
-                else head.prepare_denoise(context.vl_embs, context.embodiment_id)
+                else head.prepare_denoise(
+                    context.vl_embs,
+                    context.embodiment_id,
+                    uniform_category=context.uniform_category,
+                )
             )
             for step in range(num_steps):
                 if tables is None:

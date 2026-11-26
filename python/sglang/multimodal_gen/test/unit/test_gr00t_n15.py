@@ -1049,8 +1049,25 @@ def test_cuda_graphs_are_off_on_cpu_and_require_hoisting():
         GR00TN15PerfConfig(hoist_invariants=False).validate()
     with pytest.raises(ValueError, match="require hoist_invariants"):
         _tiny_pipeline_config(hoist_invariants=False)
-    perf = _tiny_pipeline_config(enable_action_cuda_graph=False).perf_config()
+    perf = _tiny_pipeline_config(
+        enable_action_cuda_graph=False, enable_uniform_embodiment_gemm=True
+    ).perf_config()
     assert not perf.action_cuda_graph and perf.backbone_cuda_graph
+    assert perf.uniform_embodiment_gemm and not perf.torch_compile
+
+
+def test_tier2_uniform_embodiment_gemm_is_close_and_only_for_uniform_batches():
+    obs = _padded_observation(3)
+    eager = _run_policy(
+        _policy(perf=GR00TN15PerfConfig.eager()), obs, sde=None, use_step_noise=False
+    )
+    tier2 = _policy(perf=GR00TN15PerfConfig(uniform_embodiment_gemm=True))
+    assert tier2.encode_prefix(obs).uniform_category == 2
+    fast = _run_policy(tier2, obs, sde=None, use_step_noise=False)
+    for name, ref in eager.items():
+        torch.testing.assert_close(fast[name], ref, rtol=1e-5, atol=1e-5)
+    mixed = _padded_observation(3, embodiment=[2, 1, 2])
+    assert tier2.encode_prefix(mixed).uniform_category is None
 
 
 def test_stage_forwards_the_request_cuda_graph_flag(monkeypatch):
