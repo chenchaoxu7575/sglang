@@ -21,10 +21,12 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.g
     eagle_pixel_values,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.gr00t_n15_preprocess_gpu import (
+    AccumulateMode,
     build_eagle_tables,
     cpu_antialias_taps,
     eagle_frames_cuda,
     eagle_pixel_values_cuda,
+    eagle_tables,
 )
 
 needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
@@ -66,17 +68,35 @@ def _fma(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
     return (a.double() * b.double() + c.double()).float()
 
 
+def _accumulate(gather, taps, mode: AccumulateMode, *, axis: int) -> torch.Tensor:
+    """torch's CPU `acc = t0*w0; acc += t_k*w_k` with the build's rounding."""
+    shape = [-1] + [1] * axis
+    weight = taps.weight.reshape(-1, taps.weight.shape[1], *[1] * axis)
+    count = taps.count.long().reshape(shape)
+    acc = gather(0) * weight[:, 0]
+    for k in range(1, taps.index.shape[1]):
+        value, w = gather(k), weight[:, k]
+        unfused = acc + value * w
+        if mode == AccumulateMode.UNROLLED_FMA:
+            unfused = torch.where(
+                k <= (count - 1) // 4 * 4, unfused, _fma(value, w, acc)
+            )
+        acc = torch.where(k < count, unfused, acc)
+    return acc
+
+
 def _tap_resize_reference(
-    frames: torch.Tensor, *, crop_scale: float, size: int
+    frames: torch.Tensor, *, crop_scale: float, size: int, mode: AccumulateMode
 ) -> torch.Tensor:
     """The arithmetic the CUDA kernel replays, in plain torch on CPU."""
     _, _, height, width = frames.shape
-    tables = build_eagle_tables(
+    tables = eagle_tables(
         height,
         width,
         crop_scale=crop_scale,
         image_size=size,
         device=torch.device("cpu"),
+        mode=mode,
     )
     crop_h, crop_w = (
         (int(height * crop_scale), int(width * crop_scale))
@@ -87,52 +107,50 @@ def _tap_resize_reference(
         ..., tables.top : tables.top + crop_h, tables.left : tables.left + crop_w
     ]
     cols, rows = tables.cols, tables.rows
-    h = x[..., cols.index[:, 0].long()] * cols.weight[:, 0]
-    for k in range(1, cols.index.shape[1]):
-        h = _fma(x[..., cols.index[:, k].long()], cols.weight[:, k], h)
-    w = rows.weight[:, :, None]
-    v = h[..., rows.index[:, 0].long(), :] * w[:, 0]
-    for k in range(1, rows.index.shape[1]):
-        v = _fma(h[..., rows.index[:, k].long(), :], w[:, k], v)
+    h = _accumulate(lambda k: x[..., cols.index[:, k].long()], cols, mode, axis=0)
+    v = _accumulate(lambda k: h[..., rows.index[:, k].long(), :], rows, mode, axis=1)
     return (v * 255).to(torch.uint8)
 
 
-@pytest.mark.skipif(
-    torch.backends.cpu.get_cpu_capability() == "DEFAULT",
-    reason="the non-vectorized CPU build does not contract to FMA",
-)
-@pytest.mark.parametrize("kind", ["noise", "flat", "blocks"])
-@pytest.mark.parametrize("shape", [(256, 256), (180, 320)])
-def test_cpu_resize_is_horizontal_then_vertical_fma_taps(kind, shape):
-    """The CPU antialias resize is reproduced exactly by tap-wise FMA accumulation.
+_HOST_MODE = {
+    "AVX2": AccumulateMode.UNROLLED_FMA,
+    "AVX512": AccumulateMode.UNROLLED_FMA,
+    "DEFAULT": AccumulateMode.UNFUSED,
+}.get(torch.backends.cpu.get_cpu_capability())
+# (crop height, crop width) after crop_scale -> 224: 3, 6 and 22 taps per output.
+_SHAPES = [((256, 256), 0.95, 224), ((480, 640), 0.95, 224), ((100, 300), 1.0, 28)]
 
-    Any other order or a plain multiply-add moves flat regions by 1 LSB after
-    truncation; this is the formulation the CUDA kernel implements.
+
+@pytest.mark.skipif(_HOST_MODE is None, reason="untested CPU build")
+@pytest.mark.parametrize("kind", ["noise", "flat", "blocks"])
+@pytest.mark.parametrize("shape,crop_scale,size", _SHAPES)
+def test_cpu_resize_matches_the_replayed_accumulation(kind, shape, crop_scale, size):
+    """The CPU antialias resize is reproduced exactly by the kernel's tap arithmetic.
+
+    Taps beyond the first four accumulations use FMA on AVX2/AVX512 builds; any
+    other rounding moves flat regions by 1 LSB after the truncation to uint8.
     """
     frames = _frames(kind, 4, *shape)
-    ref = eagle_frames(frames, crop_scale=0.95, image_size=224)
-    assert torch.equal(_tap_resize_reference(frames, crop_scale=0.95, size=224), ref)
+    ref = eagle_frames(frames, crop_scale=crop_scale, image_size=size)
+    out = _tap_resize_reference(
+        frames, crop_scale=crop_scale, size=size, mode=_HOST_MODE
+    )
+    assert torch.equal(out, ref)
 
 
-def test_antialias_taps_are_read_from_the_cpu_kernel():
+def test_antialias_taps_follow_the_cpu_index_ranges():
     taps = cpu_antialias_taps(243, 224)
     assert taps.index.shape == (224, 3)
-    # Rows sum to the CPU kernel's normalized weights, not to exactly 1.
-    sums = taps.weight.sum(dim=1)
-    assert float((sums - 1).abs().max()) < 1e-6
-    assert bool((taps.index[:, 1:] >= taps.index[:, :1]).all())
+    assert float((taps.weight.sum(dim=1) - 1).abs().max()) < 1e-6
+    wide = cpu_antialias_taps(608, 224)
+    assert int(wide.count.max()) == wide.index.shape[1] == 6
+    assert bool((wide.index[:, 1:] >= wide.index[:, :1]).all())
 
 
 @needs_cuda
 @pytest.mark.parametrize("kind", ["noise", "flat", "blocks"])
 @pytest.mark.parametrize(
-    "shape,crop_scale,size",
-    [
-        ((256, 256), 0.95, 224),
-        ((180, 320), 0.95, 224),
-        ((224, 224), 0.95, 224),
-        ((64, 48), 1.0, 28),
-    ],
+    "shape,crop_scale,size", [*_SHAPES, ((224, 224), 0.95, 224), ((64, 48), 1.0, 28)]
 )
 def test_cuda_eagle_frames_are_cpu_bitwise(kind, shape, crop_scale, size):
     """Regression: the CUDA resize + /255 left ~1e5 pixels 1 LSB off the CPU path."""
@@ -142,12 +160,37 @@ def test_cuda_eagle_frames_are_cpu_bitwise(kind, shape, crop_scale, size):
     tables = build_eagle_tables(
         *shape, crop_scale=crop_scale, image_size=size, device=device
     )
+    assert tables is not None
     # Request layout is NHWC; the kernel must read through the strides.
     nhwc = frames.permute(0, 2, 3, 1).contiguous().to(device).permute(0, 3, 1, 2)
     out = eagle_frames_cuda(nhwc, tables, image_size=size)
     assert torch.equal(out.cpu(), ref)
     pixels = eagle_pixel_values_cuda(nhwc, tables, image_size=size)
     assert torch.equal(pixels.cpu(), eagle_pixel_values(ref))
+
+
+@needs_cuda
+@pytest.mark.skipif(_HOST_MODE is None, reason="untested CPU build")
+def test_wrong_accumulate_mode_is_rejected():
+    """The host check must catch a mismatched rounding, or a CPU change goes silent."""
+    shape, crop_scale, size = _SHAPES[1]
+    wrong = next(mode for mode in AccumulateMode if mode != _HOST_MODE)
+    frames = _frames("flat", 4, *shape)
+    tables = eagle_tables(
+        *shape,
+        crop_scale=crop_scale,
+        image_size=size,
+        device=torch.device("cuda"),
+        mode=wrong,
+    )
+    out = eagle_frames_cuda(frames.cuda(), tables, image_size=size)
+    assert not torch.equal(
+        out.cpu(), eagle_frames(frames, crop_scale=crop_scale, image_size=size)
+    )
+    picked = build_eagle_tables(
+        *shape, crop_scale=crop_scale, image_size=size, device=torch.device("cuda")
+    )
+    assert picked is not None and picked.mode == _HOST_MODE
 
 
 # --- Preprocessor (real constructor, tiny tokenizer, synthetic metadata) ---

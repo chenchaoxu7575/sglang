@@ -25,6 +25,10 @@ import numpy as np
 import torch
 import torchvision.transforms.functional as TVF
 
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+logger = init_logger(__name__)
+
 # Eagle 2.5 processor constants (processor_config.json / config.json).
 IMG_CONTEXT_TOKEN = "<IMG_CONTEXT>"
 IMG_START_TOKEN = "<img>"
@@ -382,13 +386,14 @@ class GR00TN15Preprocessor:
         missing = [key for key in self.layout.video_keys if key not in images]
         if missing:
             raise ValueError(f"GR00T N1.5 request is missing cameras {missing}")
-        if self.image_device is not None:
-            return self._pixels_on_device(images, batch_size)
+        views = [
+            _frames_view(images[key], batch_size) for key in self.layout.video_keys
+        ]
+        tables = self._device_tables(*views[0].shape[-2:])
+        if tables is not None:
+            return self._pixels_on_device(views, tables)
         # [B, V, 3, H, W] -> sample-major [B * V, 3, H, W].
-        frames = torch.stack(
-            [_as_frames(images[key], batch_size) for key in self.layout.video_keys],
-            dim=1,
-        )
+        frames = torch.stack([view.contiguous() for view in views], dim=1)
         frames = eagle_frames(
             frames.flatten(0, 1),
             crop_scale=self.config.crop_scale,
@@ -396,18 +401,39 @@ class GR00TN15Preprocessor:
         )
         return eagle_pixel_values(frames)
 
-    def _pixels_on_device(
-        self, images: dict[str, Any], batch_size: int
-    ) -> torch.Tensor:
-        """Same pixels as the CPU path; uint8 frames cross PCIe in request layout."""
+    def _device_tables(self, height: int, width: int) -> Any:
+        """Device tables for this frame size, or None to stay on CPU."""
+        if self.image_device is None:
+            return None
         from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.gr00t_n15_preprocess_gpu import (
             build_eagle_tables,
+        )
+
+        key = (height, width)
+        if key not in self._image_tables:
+            tables = build_eagle_tables(
+                height,
+                width,
+                crop_scale=self.config.crop_scale,
+                image_size=self.config.image_size,
+                device=self.image_device,
+            )
+            if tables is None:
+                logger.warning(
+                    "GR00T N1.5 device preprocessing does not reproduce this host's "
+                    "CPU resize for %dx%d frames; keeping them on CPU",
+                    height,
+                    width,
+                )
+            self._image_tables[key] = tables
+        return self._image_tables[key]
+
+    def _pixels_on_device(self, views: list[torch.Tensor], tables: Any) -> torch.Tensor:
+        """Same pixels as the CPU path; uint8 frames cross PCIe in request layout."""
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.gr00t_n15_preprocess_gpu import (
             eagle_pixel_values_cuda,
         )
 
-        views = [
-            _frames_view(images[key], batch_size) for key in self.layout.video_keys
-        ]
         # NHWC request arrays are copied as-is; the kernel reads through strides.
         on_device = [
             (
@@ -421,17 +447,6 @@ class GR00TN15Preprocessor:
             for view in views
         ]
         frames = torch.stack(on_device, dim=1).flatten(0, 1)
-        height, width = frames.shape[-2:]
-        tables = self._image_tables.get((height, width))
-        if tables is None:
-            tables = build_eagle_tables(
-                height,
-                width,
-                crop_scale=self.config.crop_scale,
-                image_size=self.config.image_size,
-                device=self.image_device,
-            )
-            self._image_tables[(height, width)] = tables
         return eagle_pixel_values_cuda(
             frames, tables, image_size=self.config.image_size
         )
