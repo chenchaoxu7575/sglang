@@ -54,6 +54,8 @@ def gr00t_n15_action_metadata(server_args: ServerArgs) -> dict[str, Any]:
             "materialize_dtype": config.materialize_dtype,
             "numerics_profile": config.numerics_profile,
             "perf": msgspec.to_builtins(config.perf_config()),
+            "gpu_preprocess": config.enable_gpu_preprocess,
+            "prompt_cache_size": config.prompt_cache_size,
             "parallelism": {"num_gpus": server_args.num_gpus},
         },
         "defaults": {

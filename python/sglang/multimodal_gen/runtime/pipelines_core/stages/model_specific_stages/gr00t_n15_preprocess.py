@@ -16,6 +16,7 @@ Depends on torch, torchvision, numpy and a transformers tokenizer only.
 from __future__ import annotations
 
 import json
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -104,6 +105,8 @@ class GR00TN15ProcessorConfig(msgspec.Struct, frozen=True, kw_only=True):
     num_inference_steps: int = 4
     # RLinf rounds env state through bf16 before normalizing to match training.
     state_bf16_roundtrip: bool = True
+    # Token ids per distinct prompt, LRU; 0 tokenizes every request.
+    prompt_cache_size: int = 1024
 
 
 class GR00TN15Observation(msgspec.Struct, frozen=True, kw_only=True):
@@ -231,7 +234,8 @@ def eagle_frames(
     VideoResize (bilinear, antialias), VideoToNumpy ((x*255).to(uint8), which
     truncates). This host path is what RLinf rollouts run: its device
     transform is skipped because the composed transform stays in training
-    mode. Runs on CPU on purpose; the CUDA resize differs by 1 LSB.
+    mode. The CUDA resize kernel differs by 1 LSB; `eagle_frames_cuda` in
+    `gr00t_n15_preprocess_gpu` is the bitwise device equivalent.
     """
     _, _, height, width = frames.shape
     flat = frames.cpu().to(torch.float32) / 255.0
@@ -290,7 +294,12 @@ def load_eagle_tokenizer(path_or_id: str | Path):
 
 
 def _as_frames(value: Any, batch_size: int) -> torch.Tensor:
-    """Camera frames as [B, 3, H, W] uint8; accepts HWC/CHW, batched or not."""
+    """Camera frames as contiguous [B, 3, H, W] uint8; accepts HWC/CHW, batched or not."""
+    return _frames_view(value, batch_size).contiguous()
+
+
+def _frames_view(value: Any, batch_size: int) -> torch.Tensor:
+    """Camera frames as a [B, 3, H, W] uint8 view of the request array (no copy)."""
     tensor = torch.as_tensor(
         np.asarray(value) if not isinstance(value, torch.Tensor) else value
     )
@@ -325,13 +334,22 @@ class GR00TN15Preprocessor:
         *,
         model_path: str | Path,
         tokenizer_path: str | Path = QWEN3_TOKENIZER_ID,
+        device: torch.device | None = None,
     ):
+        """`device` set to a CUDA device runs the image chain there (CPU-bitwise)."""
         self.config = config
         self.layout, self.state_stats, self.action_stats = load_embodiment_stats(
             model_path, config.embodiment_tag
         )
         self.embodiment_id = EMBODIMENT_TAG_TO_ID[config.embodiment_tag]
         self.tokenizer = load_eagle_tokenizer(tokenizer_path)
+        if device is not None and torch.device(device).type != "cuda":
+            raise ValueError(
+                f"GR00T N1.5 device preprocessing needs CUDA, got {device}"
+            )
+        self.image_device = None if device is None else torch.device(device)
+        self._image_tables: dict[tuple[int, int], Any] = {}
+        self._prompt_ids: OrderedDict[str, list[int]] = OrderedDict()
 
     def __call__(self, raw: dict[str, Any]) -> GR00TN15Observation:
         if raw.get("input_ids") is not None:
@@ -364,6 +382,8 @@ class GR00TN15Preprocessor:
         missing = [key for key in self.layout.video_keys if key not in images]
         if missing:
             raise ValueError(f"GR00T N1.5 request is missing cameras {missing}")
+        if self.image_device is not None:
+            return self._pixels_on_device(images, batch_size)
         # [B, V, 3, H, W] -> sample-major [B * V, 3, H, W].
         frames = torch.stack(
             [_as_frames(images[key], batch_size) for key in self.layout.video_keys],
@@ -376,6 +396,46 @@ class GR00TN15Preprocessor:
         )
         return eagle_pixel_values(frames)
 
+    def _pixels_on_device(
+        self, images: dict[str, Any], batch_size: int
+    ) -> torch.Tensor:
+        """Same pixels as the CPU path; uint8 frames cross PCIe in request layout."""
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.gr00t_n15_preprocess_gpu import (
+            build_eagle_tables,
+            eagle_pixel_values_cuda,
+        )
+
+        views = [
+            _frames_view(images[key], batch_size) for key in self.layout.video_keys
+        ]
+        # NHWC request arrays are copied as-is; the kernel reads through strides.
+        on_device = [
+            (
+                view.permute(0, 2, 3, 1)
+                .contiguous()
+                .to(self.image_device)
+                .permute(0, 3, 1, 2)
+                if view.stride(1) == 1
+                else view.contiguous().to(self.image_device)
+            )
+            for view in views
+        ]
+        frames = torch.stack(on_device, dim=1).flatten(0, 1)
+        height, width = frames.shape[-2:]
+        tables = self._image_tables.get((height, width))
+        if tables is None:
+            tables = build_eagle_tables(
+                height,
+                width,
+                crop_scale=self.config.crop_scale,
+                image_size=self.config.image_size,
+                device=self.image_device,
+            )
+            self._image_tables[(height, width)] = tables
+        return eagle_pixel_values_cuda(
+            frames, tables, image_size=self.config.image_size
+        )
+
     def _tokenize(self, prompts: list[str]) -> tuple[torch.Tensor, torch.Tensor]:
         texts = [
             build_prompt(
@@ -385,8 +445,11 @@ class GR00TN15Preprocessor:
             )
             for prompt in prompts
         ]
-        encoded = self.tokenizer(texts, return_tensors="pt", padding=True)
-        input_ids, attention_mask = encoded["input_ids"], encoded["attention_mask"]
+        if self.config.prompt_cache_size > 0:
+            input_ids, attention_mask = self._left_padded_ids(texts)
+        else:
+            encoded = self.tokenizer(texts, return_tensors="pt", padding=True)
+            input_ids, attention_mask = encoded["input_ids"], encoded["attention_mask"]
         pad = self.config.max_seq_len - input_ids.shape[1]
         # RLinf F.pad with a negative width would silently drop the prompt tail.
         if pad < 0:
@@ -396,6 +459,29 @@ class GR00TN15Preprocessor:
             )
         input_ids = torch.nn.functional.pad(input_ids, (0, pad), value=0)
         attention_mask = torch.nn.functional.pad(attention_mask, (0, pad), value=0)
+        return input_ids, attention_mask
+
+    def _left_padded_ids(self, texts: list[str]) -> tuple[torch.Tensor, torch.Tensor]:
+        """`tokenizer(texts, padding=True)` (left padding) with per-text ids memoized."""
+        cache = self._prompt_ids
+        missing = [text for text in dict.fromkeys(texts) if text not in cache]
+        if missing:
+            for text, ids in zip(missing, self.tokenizer(missing)["input_ids"]):
+                cache[text] = ids
+        rows = []
+        for text in texts:
+            cache.move_to_end(text)
+            rows.append(cache[text])
+        while len(cache) > self.config.prompt_cache_size:
+            cache.popitem(last=False)
+        width = max(len(ids) for ids in rows)
+        input_ids = torch.full(
+            (len(rows), width), self.tokenizer.pad_token_id, dtype=torch.long
+        )
+        attention_mask = torch.zeros(len(rows), width, dtype=torch.long)
+        for row, ids in enumerate(rows):
+            input_ids[row, width - len(ids) :] = torch.tensor(ids, dtype=torch.long)
+            attention_mask[row, width - len(ids) :] = 1
         return input_ids, attention_mask
 
     def normalize_state(self, raw_state: torch.Tensor) -> torch.Tensor:

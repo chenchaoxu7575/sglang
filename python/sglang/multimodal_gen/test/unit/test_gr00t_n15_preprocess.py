@@ -1,0 +1,257 @@
+# SPDX-License-Identifier: Apache-2.0
+"""GR00T N1.5 server-side preprocessing: device image chain and prompt id cache.
+
+Both are bitwise replacements for the CPU path; every case compares against it.
+"""
+
+import json
+
+import numpy as np
+import pytest
+import torch
+
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages import (
+    gr00t_n15_preprocess as pre_mod,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.gr00t_n15_preprocess import (
+    EMBODIMENT_LAYOUTS,
+    GR00TN15Preprocessor,
+    GR00TN15ProcessorConfig,
+    eagle_frames,
+    eagle_pixel_values,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.gr00t_n15_preprocess_gpu import (
+    build_eagle_tables,
+    cpu_antialias_taps,
+    eagle_frames_cuda,
+    eagle_pixel_values_cuda,
+)
+
+needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+
+
+def _frames(kind: str, n: int, height: int, width: int) -> torch.Tensor:
+    """[n, 3, H, W] uint8 test frames; flat regions are where truncation bites."""
+    gen = torch.Generator().manual_seed(0)
+    if kind == "noise":
+        return torch.randint(
+            0, 256, (n, 3, height, width), dtype=torch.uint8, generator=gen
+        )
+    if kind == "flat":
+        levels = torch.arange(n * 3, dtype=torch.int64) * 97 % 256
+        return (
+            levels.to(torch.uint8)
+            .reshape(n, 3, 1, 1)
+            .expand(n, 3, height, width)
+            .contiguous()
+        )
+    if kind == "blocks":
+        cells = torch.randint(
+            0,
+            256,
+            (n, 3, -(-height // 16), -(-width // 16)),
+            dtype=torch.uint8,
+            generator=gen,
+        )
+        return (
+            cells.repeat_interleave(16, 2)
+            .repeat_interleave(16, 3)[..., :height, :width]
+            .contiguous()
+        )
+    raise ValueError(kind)
+
+
+def _fma(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+    # fp32 FMA via fp64: the product is exact, one rounding in the add, one to fp32.
+    return (a.double() * b.double() + c.double()).float()
+
+
+def _tap_resize_reference(
+    frames: torch.Tensor, *, crop_scale: float, size: int
+) -> torch.Tensor:
+    """The arithmetic the CUDA kernel replays, in plain torch on CPU."""
+    _, _, height, width = frames.shape
+    tables = build_eagle_tables(
+        height,
+        width,
+        crop_scale=crop_scale,
+        image_size=size,
+        device=torch.device("cpu"),
+    )
+    crop_h, crop_w = (
+        (int(height * crop_scale), int(width * crop_scale))
+        if crop_scale < 1.0
+        else (height, width)
+    )
+    x = tables.unit_lut[frames.long()][
+        ..., tables.top : tables.top + crop_h, tables.left : tables.left + crop_w
+    ]
+    cols, rows = tables.cols, tables.rows
+    h = x[..., cols.index[:, 0].long()] * cols.weight[:, 0]
+    for k in range(1, cols.index.shape[1]):
+        h = _fma(x[..., cols.index[:, k].long()], cols.weight[:, k], h)
+    w = rows.weight[:, :, None]
+    v = h[..., rows.index[:, 0].long(), :] * w[:, 0]
+    for k in range(1, rows.index.shape[1]):
+        v = _fma(h[..., rows.index[:, k].long(), :], w[:, k], v)
+    return (v * 255).to(torch.uint8)
+
+
+@pytest.mark.skipif(
+    torch.backends.cpu.get_cpu_capability() == "DEFAULT",
+    reason="the non-vectorized CPU build does not contract to FMA",
+)
+@pytest.mark.parametrize("kind", ["noise", "flat", "blocks"])
+@pytest.mark.parametrize("shape", [(256, 256), (180, 320)])
+def test_cpu_resize_is_horizontal_then_vertical_fma_taps(kind, shape):
+    """The CPU antialias resize is reproduced exactly by tap-wise FMA accumulation.
+
+    Any other order or a plain multiply-add moves flat regions by 1 LSB after
+    truncation; this is the formulation the CUDA kernel implements.
+    """
+    frames = _frames(kind, 4, *shape)
+    ref = eagle_frames(frames, crop_scale=0.95, image_size=224)
+    assert torch.equal(_tap_resize_reference(frames, crop_scale=0.95, size=224), ref)
+
+
+def test_antialias_taps_are_read_from_the_cpu_kernel():
+    taps = cpu_antialias_taps(243, 224)
+    assert taps.index.shape == (224, 3)
+    # Rows sum to the CPU kernel's normalized weights, not to exactly 1.
+    sums = taps.weight.sum(dim=1)
+    assert float((sums - 1).abs().max()) < 1e-6
+    assert bool((taps.index[:, 1:] >= taps.index[:, :1]).all())
+
+
+@needs_cuda
+@pytest.mark.parametrize("kind", ["noise", "flat", "blocks"])
+@pytest.mark.parametrize(
+    "shape,crop_scale,size",
+    [
+        ((256, 256), 0.95, 224),
+        ((180, 320), 0.95, 224),
+        ((224, 224), 0.95, 224),
+        ((64, 48), 1.0, 28),
+    ],
+)
+def test_cuda_eagle_frames_are_cpu_bitwise(kind, shape, crop_scale, size):
+    """Regression: the CUDA resize + /255 left ~1e5 pixels 1 LSB off the CPU path."""
+    frames = _frames(kind, 5, *shape)
+    ref = eagle_frames(frames, crop_scale=crop_scale, image_size=size)
+    device = torch.device("cuda")
+    tables = build_eagle_tables(
+        *shape, crop_scale=crop_scale, image_size=size, device=device
+    )
+    # Request layout is NHWC; the kernel must read through the strides.
+    nhwc = frames.permute(0, 2, 3, 1).contiguous().to(device).permute(0, 3, 1, 2)
+    out = eagle_frames_cuda(nhwc, tables, image_size=size)
+    assert torch.equal(out.cpu(), ref)
+    pixels = eagle_pixel_values_cuda(nhwc, tables, image_size=size)
+    assert torch.equal(pixels.cpu(), eagle_pixel_values(ref))
+
+
+# --- Preprocessor (real constructor, tiny tokenizer, synthetic metadata) ---
+
+
+def _tiny_tokenizer():
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    words = "pick up the black bowl place it on plate <img> </img> <IMG_CONTEXT> <|im_start|> <|im_end|>"
+    vocab = {"<pad>": 0, "<unk>": 1, **{w: i + 2 for i, w in enumerate(words.split())}}
+    backend = Tokenizer(models.WordLevel(vocab, unk_token="<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend, pad_token="<pad>", unk_token="<unk>"
+    )
+    tokenizer.padding_side = "left"
+    return tokenizer
+
+
+def _preprocessor(tmp_path, monkeypatch, **kwargs) -> GR00TN15Preprocessor:
+    layout = EMBODIMENT_LAYOUTS["libero_franka"]
+    stats = {key: {"min": [-1.0], "max": [2.0]} for key in layout.state_keys}
+    shapes = {key: {"shape": [1]} for key in layout.state_keys}
+    meta = {
+        "libero_franka": {
+            "modalities": {"state": shapes, "action": shapes},
+            "statistics": {"state": stats, "action": stats},
+        }
+    }
+    (tmp_path / "experiment_cfg").mkdir(exist_ok=True)
+    (tmp_path / "experiment_cfg" / "metadata.json").write_text(json.dumps(meta))
+    monkeypatch.setattr(pre_mod, "load_eagle_tokenizer", lambda path: _tiny_tokenizer())
+    config = GR00TN15ProcessorConfig(
+        tokens_per_image=4, max_seq_len=64, prompt_cache_size=kwargs.pop("cache", 1024)
+    )
+    return GR00TN15Preprocessor(config, model_path=tmp_path, **kwargs)
+
+
+def _raw(batch: int, tasks: list[str]) -> dict:
+    gen = np.random.default_rng(0)
+    return {
+        "prompt": [tasks[i % len(tasks)] for i in range(batch)],
+        "images": {
+            "image": gen.integers(0, 256, (batch, 256, 256, 3), dtype=np.uint8),
+            "wrist_image": gen.integers(0, 256, (batch, 256, 256, 3), dtype=np.uint8),
+        },
+        "state": gen.standard_normal((batch, 7)).astype(np.float32),
+    }
+
+
+def test_prompt_cache_matches_batch_tokenization(tmp_path, monkeypatch):
+    """Memoized ids reproduce `tokenizer(texts, padding=True)` incl. left padding."""
+    cached = _preprocessor(tmp_path, monkeypatch, cache=2)
+    plain = _preprocessor(tmp_path, monkeypatch, cache=0)
+    batches = [
+        ["pick up the bowl", "place it on the black plate now", "pick up the bowl"],
+        ["place it", "pick up the black bowl"],
+        ["pick up the bowl", "a b c d e f g"],  # evicts, then re-tokenizes
+    ]
+    for prompts in batches:
+        ids, mask = cached._tokenize(prompts)
+        ref_ids, ref_mask = plain._tokenize(prompts)
+        assert torch.equal(ids, ref_ids) and torch.equal(mask, ref_mask)
+        assert ids.dtype == ref_ids.dtype == torch.long
+    assert len(cached._prompt_ids) == 2
+
+
+@needs_cuda
+def test_device_preprocessor_matches_cpu_path(tmp_path, monkeypatch):
+    cpu = _preprocessor(tmp_path, monkeypatch, cache=0)
+    gpu = _preprocessor(tmp_path, monkeypatch, device=torch.device("cuda"))
+    raw = _raw(3, ["pick up the bowl", "place it on the plate"])
+    a, b = cpu(raw), gpu(raw)
+    assert b.pixel_values.device.type == "cuda"
+    for name in (
+        "pixel_values",
+        "input_ids",
+        "attention_mask",
+        "state",
+        "state_mask",
+        "embodiment_id",
+    ):
+        x, y = getattr(a, name), getattr(b, name).cpu()
+        assert x.dtype == y.dtype and torch.equal(x, y), name
+
+
+def test_device_preprocessor_rejects_non_cuda_device(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match="needs CUDA"):
+        _preprocessor(tmp_path, monkeypatch, device=torch.device("cpu"))
+
+
+def test_gpu_preprocess_is_default_and_falls_back_off_cuda():
+    from sglang.multimodal_gen.configs.pipeline_configs.gr00t_n15 import (
+        GR00TN15PipelineConfig,
+    )
+    from sglang.multimodal_gen.runtime.pipelines.gr00t_n15 import preprocess_device
+
+    config = GR00TN15PipelineConfig()
+    assert config.enable_gpu_preprocess is True
+    assert preprocess_device(config, torch.device("cpu")) is None
+    cuda = torch.device("cuda", 0)
+    assert (
+        preprocess_device(GR00TN15PipelineConfig(enable_gpu_preprocess=False), cuda)
+        is None
+    )
+    assert preprocess_device(config, cuda) == cuda

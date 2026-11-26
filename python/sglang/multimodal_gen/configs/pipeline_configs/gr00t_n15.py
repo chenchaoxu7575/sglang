@@ -59,6 +59,12 @@ class GR00TN15PipelineConfig(PipelineConfig):
     with_value_head: bool = False
     materialize_dtype: str = "bf16"
 
+    # Run the Eagle image chain on the policy's CUDA device (bitwise equal to
+    # the CPU path); False keeps it on CPU.
+    enable_gpu_preprocess: bool = True
+    # Memoized token ids per distinct prompt (bitwise equal); 0 disables.
+    prompt_cache_size: int = 1024
+
     # Tier-1 speedups, bitwise equal to eager; see GR00TN15PerfConfig.
     hoist_invariants: bool = True
     enable_backbone_cuda_graph: bool = True
@@ -90,6 +96,10 @@ class GR00TN15PipelineConfig(PipelineConfig):
             raise ValueError(
                 f"No GR00T N1.5 key layout for embodiment {self.embodiment_tag!r}; "
                 f"known: {sorted(EMBODIMENT_LAYOUTS)}"
+            )
+        if self.prompt_cache_size < 0:
+            raise ValueError(
+                f"prompt_cache_size must be >= 0, got {self.prompt_cache_size}"
             )
         if self.materialize_dtype not in _DTYPES:
             raise ValueError(f"materialize_dtype must be one of {sorted(_DTYPES)}")
@@ -124,6 +134,7 @@ class GR00TN15PipelineConfig(PipelineConfig):
             action_dim=self.action_dim,
             num_inference_steps=self.default_num_inference_steps,
             state_bf16_roundtrip=self.numerics_profile == "rlinf",
+            prompt_cache_size=self.prompt_cache_size,
         )
 
     def supports_dynamic_batching(self) -> bool:

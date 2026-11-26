@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import importlib.util
+
 import torch
 
 from sglang.multimodal_gen.configs.pipeline_configs.gr00t_n15 import (
@@ -29,6 +31,21 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.vla import (
     VLAObservationPreprocessStage,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+logger = init_logger(__name__)
+
+
+def preprocess_device(
+    config: GR00TN15PipelineConfig, policy_device: torch.device
+) -> torch.device | None:
+    """Policy's CUDA device when GPU preprocessing is on, else None (CPU path)."""
+    if not config.enable_gpu_preprocess or policy_device.type != "cuda":
+        return None
+    if importlib.util.find_spec("triton") is None:
+        logger.warning("GR00T N1.5 GPU preprocessing needs Triton; using the CPU path")
+        return None
+    return policy_device
 
 
 class GR00TN15Pipeline(ComposedPipelineBase):
@@ -56,12 +73,14 @@ class GR00TN15Pipeline(ComposedPipelineBase):
 
     def initialize_pipeline(self, server_args: ServerArgs) -> None:
         config: GR00TN15PipelineConfig = server_args.pipeline_config
+        policy_model = self.get_module("policy_model")
         # Local checkpoint dir after download; holds experiment_cfg/metadata.json.
-        local_path = self.get_module("policy_model").model_path
+        local_path = policy_model.model_path
         self.preprocessor = GR00TN15Preprocessor(
             config.processor_config(),
             model_path=local_path,
             tokenizer_path=resolve_tokenizer_path(local_path, config.tokenizer_path),
+            device=preprocess_device(config, policy_model.device),
         )
         self.decoder = GR00TN15ActionDecoder(self.preprocessor.action_stats)
 
