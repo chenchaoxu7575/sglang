@@ -52,6 +52,8 @@ class GR00TN15SamplingParams(ActionSamplingParams):
     action_dim: int = 32
     output_format: str = "list"
     return_timing: bool = True
+    # False runs this request eagerly even when the server captures CUDA graphs.
+    enable_cuda_graph: bool = True
 
     # "normalized": model output [N, horizon, action_dim]; "raw": unnormalized
     # robot action [N, horizon, D]; "env": raw plus the embodiment's env conversion.
@@ -106,6 +108,7 @@ class GR00TN15SamplingParams(ActionSamplingParams):
             "options": {
                 "output_format": self.output_format,
                 "return_timing": self.return_timing,
+                "enable_cuda_graph": self.enable_cuda_graph,
                 "action_space": self.action_space,
                 "action_chunk": self.action_chunk,
                 "embodiment_tag": self.embodiment_tag,

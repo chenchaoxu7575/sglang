@@ -44,6 +44,10 @@ ENV_ACTION_CONVERTERS: dict[str, Callable[..., np.ndarray]] = {
 }
 
 
+def _cuda_graph_enabled(batch: Req) -> bool:
+    return bool(vla_options(batch).get("enable_cuda_graph", True))
+
+
 class GR00TN15PrefixStage(PipelineStage):
     def __init__(self, policy_model: GR00TN15PolicyModel):
         super().__init__()
@@ -57,7 +61,7 @@ class GR00TN15PrefixStage(PipelineStage):
         start = time.perf_counter()
         state = vla_state(batch)
         state["prefix_context"] = self.policy_model.encode_prefix(
-            state["observation_batch"]
+            state["observation_batch"], use_cuda_graph=_cuda_graph_enabled(batch)
         )
         state["cache"] = {"hit": False, "scope": "request", "mode": "disabled"}
         vla_timings(batch)["prefix_ms"] = (time.perf_counter() - start) * 1000
@@ -102,6 +106,7 @@ class GR00TN15DenoiseStage(PipelineStage):
             sde=GR00TN15SdeConfig(**sde) if sde else None,
             generator=generator,
             compute_value=compute_value,
+            use_cuda_graph=_cuda_graph_enabled(batch),
         )
         synchronize_vla_action_tensor(result.actions)
         state["action_result"] = result

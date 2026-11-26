@@ -19,8 +19,9 @@ from __future__ import annotations
 import importlib.util
 import json
 import re
+from collections import OrderedDict
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import msgspec
 import torch
@@ -29,8 +30,10 @@ from torch import nn
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.models.vlas.gr00t_n15_core import (
     _KEY_PREFIXES,
+    BackbonePlan,
     GR00TN15ArchConfig,
     GR00TN15CoreModel,
+    UnpadInfo,
     build_core_model,
     checkpoint_has_value_head,
     load_core_weights,
@@ -39,11 +42,51 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.g
     QWEN3_TOKENIZER_ID,
     GR00TN15Observation,
 )
+from sglang.multimodal_gen.runtime.vla.cuda_graph import VLATensorGraphRunner
 
 if TYPE_CHECKING:
     from sglang.multimodal_gen.configs.pipeline_configs.gr00t_n15 import (
         GR00TN15PipelineConfig,
     )
+
+
+class GR00TN15PerfConfig(msgspec.Struct, frozen=True, kw_only=True):
+    """Inference speedups.
+
+    Every option keeps outputs bitwise equal to the eager path: step invariants
+    hoisted out of the denoise loop, host-built backbone inputs (no host syncs),
+    and CUDA graphs per exact input shape (no batch padding).
+    """
+
+    # The CUDA graphs need the hoisted (sync-free) path.
+    hoist_invariants: bool = True
+    backbone_cuda_graph: bool = True
+    backbone_cuda_graph_max_entries: int = 2
+    # Capture a backbone signature (batch, valid-token total, longest prompt) on
+    # its Nth sighting; prompt-length mixes that do not repeat stay eager.
+    backbone_cuda_graph_min_repeats: int = 2
+    action_cuda_graph: bool = True
+    action_cuda_graph_max_entries: int = 4
+
+    @classmethod
+    def eager(cls) -> GR00TN15PerfConfig:
+        """The pre-M4 execution path; the bitwise reference for tier 1."""
+        return cls(
+            hoist_invariants=False, backbone_cuda_graph=False, action_cuda_graph=False
+        )
+
+    def validate(self) -> None:
+        if not self.hoist_invariants and (
+            self.backbone_cuda_graph or self.action_cuda_graph
+        ):
+            raise ValueError("GR00T N1.5 CUDA graphs require hoist_invariants=True")
+        for name in (
+            "backbone_cuda_graph_max_entries",
+            "action_cuda_graph_max_entries",
+            "backbone_cuda_graph_min_repeats",
+        ):
+            if getattr(self, name) < 0:
+                raise ValueError(f"{name} must be non-negative")
 
 
 class GR00TN15Context(msgspec.Struct, kw_only=True):
@@ -63,6 +106,12 @@ class GR00TN15SdeConfig(msgspec.Struct, frozen=True, kw_only=True):
     sde_steps: tuple[int, ...] = ()
 
 
+def _sde_key(sde: GR00TN15SdeConfig | None) -> tuple | None:
+    if sde is None:
+        return None
+    return (sde.noise_method, float(sde.noise_level), tuple(sde.sde_steps))
+
+
 class GR00TN15ActionResult(msgspec.Struct, kw_only=True):
     actions: torch.Tensor  # [B, T, action_dim] normalized, model dtype
     chains: torch.Tensor  # [B, num_steps + 1, T, action_dim]
@@ -79,27 +128,31 @@ def timestep_bucket(
     return ((idx / float(num_steps)) * buckets).to(torch.int64)
 
 
-def flow_step_mean_std(
-    x_t: torch.Tensor,
-    v_t: torch.Tensor,
+class FlowStepCoefficients(msgspec.Struct, frozen=True, kw_only=True):
+    """x_t-independent factors of one RLinf flow step, [B, 1, 1] in the model dtype."""
+
+    t_input: torch.Tensor
+    one_minus_t: torch.Tensor
+    x0_weight: torch.Tensor
+    x1_weight: torch.Tensor
+    std: torch.Tensor
+
+
+def flow_step_coefficients(
     *,
     step: int,
     num_steps: int,
     sde: GR00TN15SdeConfig | None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """RLinf `sample_mean_var_val` update in the model dtype.
-
-    The eval branch is x0_pred*(1-(t+dt)) + x1_pred*(t+dt), not x_t + v*dt; the
-    two differ in bf16 rounding.
-    """
-    batch = x_t.shape[0]
-    device = x_t.device
+    batch: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> FlowStepCoefficients:
+    """RLinf `sample_mean_var_val` factors; elementwise, so [B, 1, 1] here equals
+    RLinf's [B, T, D] expansion bit for bit."""
     idx = torch.tensor(step).expand(batch)
-    timesteps = torch.linspace(0, 1, num_steps + 1, device=device, dtype=x_t.dtype)
-    t_input = timesteps[idx][:, None, None].expand_as(x_t)
-    delta = (timesteps[idx + 1] - timesteps[idx])[:, None, None].expand_as(x_t)
-    x0_pred = x_t - v_t * t_input
-    x1_pred = x_t + v_t * (1 - t_input)
+    timesteps = torch.linspace(0, 1, num_steps + 1, device=device, dtype=dtype)
+    t_input = timesteps[idx][:, None, None]
+    delta = (timesteps[idx + 1] - timesteps[idx])[:, None, None]
     method = "eval" if sde is None or step not in sde.sde_steps else sde.noise_method
     if method == "eval":
         x0_weight = 1 - (t_input + delta)
@@ -109,7 +162,7 @@ def flow_step_mean_std(
         noise_level = torch.tensor(sde.noise_level).to(device)
         safe_t = torch.where(timesteps == 0, timesteps[1], timesteps)
         sigmas = noise_level * torch.sqrt((1 - timesteps) / safe_t)[:-1]
-        sigma_i = sigmas[idx][:, None, None].expand_as(x_t)
+        sigma_i = sigmas[idx][:, None, None]
         x0_weight = (
             torch.ones_like(t_input)
             - (t_input + delta)
@@ -126,7 +179,75 @@ def flow_step_mean_std(
         std = (1 - (t_input + delta)) * sin_term
     else:
         raise ValueError(f"Unsupported GR00T N1.5 noise method {method!r}")
-    return x0_pred * x0_weight + x1_pred * x1_weight, std
+    return FlowStepCoefficients(
+        t_input=t_input,
+        one_minus_t=1 - t_input,
+        x0_weight=x0_weight,
+        x1_weight=x1_weight,
+        std=std,
+    )
+
+
+def flow_step_mean(
+    x_t: torch.Tensor, v_t: torch.Tensor, coeffs: FlowStepCoefficients
+) -> torch.Tensor:
+    """The eval branch is x0_pred*(1-(t+dt)) + x1_pred*(t+dt), not x_t + v*dt; the
+    two differ in bf16 rounding."""
+    x0_pred = x_t - v_t * coeffs.t_input
+    x1_pred = x_t + v_t * coeffs.one_minus_t
+    return x0_pred * coeffs.x0_weight + x1_pred * coeffs.x1_weight
+
+
+def flow_step_mean_std(
+    x_t: torch.Tensor,
+    v_t: torch.Tensor,
+    *,
+    step: int,
+    num_steps: int,
+    sde: GR00TN15SdeConfig | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """RLinf `sample_mean_var_val` update in the model dtype; std is [B, T, D]."""
+    coeffs = flow_step_coefficients(
+        step=step,
+        num_steps=num_steps,
+        sde=sde,
+        batch=x_t.shape[0],
+        device=x_t.device,
+        dtype=x_t.dtype,
+    )
+    return flow_step_mean(x_t, v_t, coeffs), coeffs.std.expand_as(x_t)
+
+
+class StepTables(msgspec.Struct, frozen=True, kw_only=True):
+    """Weight-independent per-step inputs of the denoise loop, stacked over steps."""
+
+    timesteps: torch.Tensor  # [K, B] int64 buckets
+    action_tau: torch.Tensor  # [K, B, T, input_embedding_dim], model dtype
+    t_input: torch.Tensor  # [K, B, 1, 1] (and the four below)
+    one_minus_t: torch.Tensor
+    x0_weight: torch.Tensor
+    x1_weight: torch.Tensor
+    std: torch.Tensor
+
+    def tensors(self) -> tuple[torch.Tensor, ...]:
+        return tuple(getattr(self, name) for name in self.__struct_fields__)
+
+    @classmethod
+    def from_tensors(cls, tensors: tuple[torch.Tensor, ...]) -> StepTables:
+        return cls(**dict(zip(cls.__struct_fields__, tensors, strict=True)))
+
+    def step(self, k: int) -> tuple[torch.Tensor, torch.Tensor, FlowStepCoefficients]:
+        return (
+            self.timesteps[k],
+            self.action_tau[k],
+            FlowStepCoefficients(
+                t_input=self.t_input[k],
+                one_minus_t=self.one_minus_t[k],
+                x0_weight=self.x0_weight[k],
+                x1_weight=self.x1_weight[k],
+                std=self.std[k],
+            ),
+        )
 
 
 def gaussian_log_prob(
@@ -190,7 +311,12 @@ class GR00TN15PolicyModel(nn.Module):
     param_names_mapping = checkpoint_param_names_mapping("core.")
 
     def __init__(
-        self, core: GR00TN15CoreModel, *, model_path: str, device: torch.device
+        self,
+        core: GR00TN15CoreModel,
+        *,
+        model_path: str,
+        device: torch.device,
+        perf: GR00TN15PerfConfig | None = None,
     ):
         super().__init__()
         self.core = core
@@ -198,6 +324,22 @@ class GR00TN15PolicyModel(nn.Module):
         self.model_path = model_path
         self.device = device
         self.dtype = core.mlp1.weight.dtype
+        self.perf = GR00TN15PerfConfig() if perf is None else perf
+        self.perf.validate()
+        on_cuda = device.type == "cuda"
+        self._backbone_graphs = VLATensorGraphRunner(
+            "GR00T N1.5 backbone",
+            enabled=on_cuda and self.perf.backbone_cuda_graph,
+            max_entries=self.perf.backbone_cuda_graph_max_entries,
+        )
+        self._action_graphs = VLATensorGraphRunner(
+            "GR00T N1.5 action",
+            enabled=on_cuda and self.perf.action_cuda_graph,
+            max_entries=self.perf.action_cuda_graph_max_entries,
+        )
+        self._backbone_sightings: dict[Any, int] = {}
+        # Weight-independent, so they survive weight updates.
+        self._step_tables: OrderedDict[Any, StepTables] = OrderedDict()
 
     @classmethod
     def load(
@@ -208,6 +350,7 @@ class GR00TN15PolicyModel(nn.Module):
         dtype: torch.dtype = torch.bfloat16,
         value_head_path: str | Path | None = None,
         with_value_head: bool = False,
+        perf: GR00TN15PerfConfig | None = None,
     ) -> GR00TN15PolicyModel:
         """Load from a local checkpoint dir (config.json + *.safetensors).
 
@@ -240,7 +383,7 @@ class GR00TN15PolicyModel(nn.Module):
             raise ValueError(
                 f"GR00T N1.5 checkpoint is missing {len(missing)} tensors: {missing[:8]}"
             )
-        return cls(core, model_path=str(local_path), device=device)
+        return cls(core, model_path=str(local_path), device=device, perf=perf)
 
     @classmethod
     def from_pretrained(
@@ -262,30 +405,136 @@ class GR00TN15PolicyModel(nn.Module):
             dtype=config.torch_dtype(),
             value_head_path=config.value_head_path,
             with_value_head=config.with_value_head,
+            perf=config.perf_config(),
         )
 
+    def graph_cache_info(self) -> dict[str, Any]:
+        return {
+            "backbone": self._backbone_graphs.cache_info(),
+            "action": self._action_graphs.cache_info(),
+        }
+
     @torch.no_grad()
-    def encode_prefix(self, observation: GR00TN15Observation) -> GR00TN15Context:
+    def encode_prefix(
+        self, observation: GR00TN15Observation, *, use_cuda_graph: bool = True
+    ) -> GR00TN15Context:
         """Backbone + VL self-attention + state encoder; inputs cast as RLinf does (fp32 -> bf16)."""
-        input_ids = observation.input_ids.to(self.device)
         expected = observation.pixel_values.shape[0] * self.cfg.num_image_tokens
         if int((observation.input_ids == self.cfg.image_token_index).sum()) != expected:
             raise ValueError("GR00T N1.5 image token count does not match pixel_values")
         embodiment_id = observation.embodiment_id.to(self.device)
-        state = observation.state.to(self.device, dtype=self.dtype)
-        with set_forward_context(current_timestep=0, attn_metadata=None):
-            backbone = self.core.forward_backbone(
-                pixel_values=observation.pixel_values.to(self.device, dtype=self.dtype),
-                input_ids=input_ids,
-                attention_mask=observation.attention_mask.to(self.device),
+        inputs = (
+            observation.pixel_values.to(self.device, dtype=self.dtype),
+            observation.input_ids.to(self.device),
+            observation.attention_mask.to(self.device),
+            observation.state.to(self.device, dtype=self.dtype),
+            embodiment_id,
+        )
+        if not self.perf.hoist_invariants:
+            backbone, vl_embs, state_features = self._encode_prefix_eager(*inputs)
+        else:
+            backbone, vl_embs, state_features = self._encode_prefix_planned(
+                observation, inputs, use_cuda_graph=use_cuda_graph
             )
-            vl_embs = self.core.process_backbone(backbone)
         return GR00TN15Context(
             vl_embs=vl_embs,
-            state_features=self.core.encode_state(state, embodiment_id),
+            state_features=state_features,
             embodiment_id=embodiment_id,
             backbone_features=backbone,
         )
+
+    def _encode_prefix_eager(
+        self,
+        pixel_values: torch.Tensor,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        state: torch.Tensor,
+        embodiment_id: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        with set_forward_context(current_timestep=0, attn_metadata=None):
+            backbone = self.core.forward_backbone(
+                pixel_values=pixel_values,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+            )
+            vl_embs = self.core.process_backbone(backbone)
+        return backbone, vl_embs, self.core.encode_state(state, embodiment_id)
+
+    def _encode_prefix_planned(
+        self,
+        observation: GR00TN15Observation,
+        inputs: tuple[torch.Tensor, ...],
+        *,
+        use_cuda_graph: bool,
+    ) -> tuple[torch.Tensor, ...]:
+        plan = self.core.backbone_plan(
+            input_ids=observation.input_ids,
+            attention_mask=observation.attention_mask,
+            device=self.device,
+            dtype=self.dtype,
+        )
+        unpad = plan.unpad
+        max_seqlen = None if unpad is None else unpad.max_seqlen
+        unpad_tensors = () if unpad is None else (unpad.indices, unpad.cu_seqlens)
+        graph_inputs = (
+            *inputs,
+            plan.image_slots,
+            plan.rope_cos,
+            plan.rope_sin,
+            *unpad_tensors,
+        )
+
+        def run(
+            pixel_values: torch.Tensor,
+            input_ids: torch.Tensor,
+            attention_mask: torch.Tensor,
+            state: torch.Tensor,
+            embodiment_id: torch.Tensor,
+            image_slots: torch.Tensor,
+            rope_cos: torch.Tensor,
+            rope_sin: torch.Tensor,
+            *unpad_args: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            graph_plan = BackbonePlan(
+                image_slots=image_slots,
+                unpad=(
+                    UnpadInfo(
+                        indices=unpad_args[0],
+                        cu_seqlens=unpad_args[1],
+                        max_seqlen=max_seqlen,
+                    )
+                    if unpad_args
+                    else None
+                ),
+                rope_cos=rope_cos,
+                rope_sin=rope_sin,
+            )
+            with set_forward_context(current_timestep=0, attn_metadata=None):
+                backbone = self.core.forward_backbone(
+                    pixel_values=pixel_values,
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    plan=graph_plan,
+                )
+                vl_embs = self.core.process_backbone(backbone)
+            return backbone, vl_embs, self.core.encode_state(state, embodiment_id)
+
+        key = ("backbone", max_seqlen)
+        if not (use_cuda_graph and self._backbone_graph_ready(key, graph_inputs)):
+            return run(*graph_inputs)
+        # Static graph outputs are overwritten by the next replay.
+        outputs = self._backbone_graphs.run(run, graph_inputs, key=key)
+        return tuple(t.clone() for t in outputs)
+
+    def _backbone_graph_ready(self, key: Any, inputs: tuple[torch.Tensor, ...]) -> bool:
+        if not self._backbone_graphs.enabled:
+            return False
+        signature = (key, tuple((tuple(t.shape), t.dtype) for t in inputs))
+        if len(self._backbone_sightings) > 4096:
+            self._backbone_sightings.clear()
+        seen = self._backbone_sightings.get(signature, 0) + 1
+        self._backbone_sightings[signature] = seen
+        return seen >= self.perf.backbone_cuda_graph_min_repeats
 
     @torch.no_grad()
     def denoise_step(
@@ -313,6 +562,77 @@ class GR00TN15PolicyModel(nn.Module):
             dtype=self.dtype,
         )
 
+    def step_tables(
+        self, *, batch: int, num_steps: int, sde: GR00TN15SdeConfig | None
+    ) -> StepTables:
+        """Per-step buckets, action time embedding and flow factors, cached by shape."""
+        key = (batch, num_steps, _sde_key(sde))
+        tables = self._step_tables.get(key)
+        if tables is not None:
+            self._step_tables.move_to_end(key)
+            return tables
+        encoder = self.core.action_head.action_encoder
+        timesteps, taus, coeffs = [], [], []
+        for step in range(num_steps):
+            timestep = timestep_bucket(
+                step,
+                num_steps=num_steps,
+                buckets=self.cfg.num_timestep_buckets,
+                batch_size=batch,
+            ).to(self.device)
+            timesteps.append(timestep)
+            taus.append(
+                encoder.time_embedding(
+                    timestep, horizon=self.cfg.action_horizon, dtype=self.dtype
+                )
+            )
+            coeffs.append(
+                flow_step_coefficients(
+                    step=step,
+                    num_steps=num_steps,
+                    sde=sde,
+                    batch=batch,
+                    device=self.device,
+                    dtype=self.dtype,
+                )
+            )
+        tables = StepTables(
+            timesteps=torch.stack(timesteps),
+            action_tau=torch.stack(taus),
+            **{
+                name: torch.stack([getattr(c, name) for c in coeffs])
+                for name in FlowStepCoefficients.__struct_fields__
+            },
+        )
+        self._step_tables[key] = tables
+        if len(self._step_tables) > 16:
+            self._step_tables.popitem(last=False)
+        return tables
+
+    def _sde_noise(
+        self,
+        *,
+        batch: int,
+        sde_steps: tuple[int, ...],
+        step_noise: torch.Tensor | None,
+        generator: torch.Generator | None,
+    ) -> torch.Tensor | None:
+        """[B, len(sde_steps), T, D]; drawn in step order, as the loop would draw it."""
+        if not sde_steps:
+            return None
+        shape = (batch, self.cfg.action_horizon, self.cfg.action_dim)
+        eps = [
+            (
+                step_noise[:, step].to(self.device, dtype=self.dtype)
+                if step_noise is not None
+                else torch.randn(
+                    shape, generator=generator, device=self.device, dtype=self.dtype
+                )
+            )
+            for step in sde_steps
+        ]
+        return torch.stack(eps, dim=1)
+
     @torch.no_grad()
     def sample_actions(
         self,
@@ -324,62 +644,170 @@ class GR00TN15PolicyModel(nn.Module):
         sde: GR00TN15SdeConfig | None = None,
         generator: torch.Generator | None = None,
         compute_value: bool = False,
+        use_cuda_graph: bool = True,
     ) -> GR00TN15ActionResult:
         """Integrate t: 0 -> 1. `step_noise[:, i]` feeds step i; only SDE steps use it."""
         batch = context.vl_embs.shape[0]
         num_steps = num_steps or self.cfg.num_inference_timesteps
         if noise is None:
-            x_t = self.sample_noise(batch, generator=generator)
+            x_0 = self.sample_noise(batch, generator=generator)
         else:
-            x_t = noise.to(self.device, dtype=self.dtype)
-        chains, velocities, log_probs = [x_t], [], []
-        for step in range(num_steps):
-            timestep = timestep_bucket(
-                step,
-                num_steps=num_steps,
-                buckets=self.cfg.num_timestep_buckets,
-                batch_size=batch,
-            ).to(self.device)
-            v_t = self.denoise_step(context, x_t, timestep)
-            mean, std = flow_step_mean_std(
-                x_t, v_t, step=step, num_steps=num_steps, sde=sde
-            )
-            if sde is not None and step in sde.sde_steps:
-                eps = (
-                    step_noise[:, step].to(self.device, dtype=self.dtype)
-                    if step_noise is not None
-                    else torch.randn(
-                        x_t.shape,
-                        generator=generator,
-                        device=self.device,
-                        dtype=self.dtype,
-                    )
-                )
-                x_t = mean + eps * std
-            else:
-                # std is exactly zero on ODE steps; RLinf's `mean + eps * 0` equals mean.
-                x_t = mean
-            log_probs.append(gaussian_log_prob(x_t, mean, std))
-            chains.append(x_t)
-            velocities.append(v_t)
-        value = None
-        if compute_value:
-            value = self.core.action_head.value(context.vl_embs, context.state_features)
-        return GR00TN15ActionResult(
-            actions=x_t,
-            chains=torch.stack(chains, dim=1),
-            velocities=velocities,
-            log_probs=torch.stack(log_probs, dim=1),
-            value=value,
+            x_0 = noise.to(self.device, dtype=self.dtype)
+        sde_steps = tuple(
+            step
+            for step in range(num_steps)
+            if sde is not None and step in sde.sde_steps
         )
+        eps = self._sde_noise(
+            batch=batch, sde_steps=sde_steps, step_noise=step_noise, generator=generator
+        )
+        if compute_value and self.core.action_head.value_head is None:
+            raise RuntimeError("GR00T N1.5 value head was not loaded")
+        tables = (
+            self.step_tables(batch=batch, num_steps=num_steps, sde=sde)
+            if self.perf.hoist_invariants
+            else None
+        )
+
+        def run(
+            vl_embs: torch.Tensor,
+            state_features: torch.Tensor,
+            embodiment_id: torch.Tensor,
+            x_t: torch.Tensor,
+            *rest: torch.Tensor,
+        ) -> tuple[torch.Tensor, ...]:
+            step_eps = rest[0] if eps is not None else None
+            table_tensors = rest[1:] if eps is not None else rest
+            return self._denoise_loop(
+                GR00TN15Context(
+                    vl_embs=vl_embs,
+                    state_features=state_features,
+                    embodiment_id=embodiment_id,
+                ),
+                x_t,
+                eps=step_eps,
+                tables=(
+                    StepTables.from_tensors(table_tensors) if table_tensors else None
+                ),
+                num_steps=num_steps,
+                sde=sde,
+                sde_steps=sde_steps,
+                compute_value=compute_value,
+            )
+
+        inputs = (
+            context.vl_embs,
+            context.state_features,
+            context.embodiment_id,
+            x_0,
+            *(() if eps is None else (eps,)),
+            *(() if tables is None else tables.tensors()),
+        )
+        if use_cuda_graph and tables is not None and self._action_graphs.enabled:
+            key = (
+                "action",
+                num_steps,
+                _sde_key(sde),
+                compute_value,
+            )
+            # Static graph outputs are overwritten by the next replay.
+            outputs = tuple(
+                t.clone() for t in self._action_graphs.run(run, inputs, key=key)
+            )
+        else:
+            outputs = run(*inputs)
+        actions, chains, velocities, log_probs = outputs[:4]
+        return GR00TN15ActionResult(
+            actions=actions,
+            chains=chains,
+            velocities=list(velocities.unbind(dim=1)),
+            log_probs=log_probs,
+            value=outputs[4] if compute_value else None,
+        )
+
+    def _denoise_loop(
+        self,
+        context: GR00TN15Context,
+        x_t: torch.Tensor,
+        *,
+        eps: torch.Tensor | None,
+        tables: StepTables | None,
+        num_steps: int,
+        sde: GR00TN15SdeConfig | None,
+        sde_steps: tuple[int, ...],
+        compute_value: bool,
+    ) -> tuple[torch.Tensor, ...]:
+        """Device-only when `tables` is given (CUDA-graph capturable); without it
+        every step rebuilds its invariants as the pre-M4 loop did."""
+        head = self.core.action_head
+        batch = x_t.shape[0]
+        chains, velocities, log_probs = [x_t], [], []
+        with set_forward_context(current_timestep=0, attn_metadata=None):
+            plan = (
+                None
+                if tables is None
+                else head.prepare_denoise(context.vl_embs, context.embodiment_id)
+            )
+            for step in range(num_steps):
+                if tables is None:
+                    timestep = timestep_bucket(
+                        step,
+                        num_steps=num_steps,
+                        buckets=self.cfg.num_timestep_buckets,
+                        batch_size=batch,
+                    ).to(self.device)
+                    tau = None
+                    coeffs = flow_step_coefficients(
+                        step=step,
+                        num_steps=num_steps,
+                        sde=sde,
+                        batch=batch,
+                        device=x_t.device,
+                        dtype=x_t.dtype,
+                    )
+                else:
+                    timestep, tau, coeffs = tables.step(step)
+                v_t = head.velocity(
+                    vl_embs=context.vl_embs,
+                    state_features=context.state_features,
+                    x_t=x_t,
+                    timestep=timestep,
+                    embodiment_id=context.embodiment_id,
+                    plan=plan,
+                    action_tau=tau,
+                )
+                mean = flow_step_mean(x_t, v_t, coeffs)
+                std = coeffs.std.expand_as(x_t)
+                if step in sde_steps:
+                    x_t = mean + eps[:, sde_steps.index(step)] * std
+                else:
+                    # std is exactly zero on ODE steps; RLinf's `mean + eps * 0` equals mean.
+                    x_t = mean
+                log_probs.append(gaussian_log_prob(x_t, mean, std))
+                chains.append(x_t)
+                velocities.append(v_t)
+        outputs = (
+            x_t,
+            torch.stack(chains, dim=1),
+            torch.stack(velocities, dim=1),
+            torch.stack(log_probs, dim=1),
+        )
+        if compute_value:
+            outputs += (head.value(context.vl_embs, context.state_features),)
+        return outputs
 
 
 __all__ = [
     "checkpoint_param_names_mapping",
+    "FlowStepCoefficients",
     "GR00TN15ActionResult",
     "GR00TN15Context",
+    "GR00TN15PerfConfig",
     "GR00TN15PolicyModel",
     "GR00TN15SdeConfig",
+    "StepTables",
+    "flow_step_coefficients",
+    "flow_step_mean",
     "flow_step_mean_std",
     "resolve_tokenizer_path",
     "timestep_bucket",

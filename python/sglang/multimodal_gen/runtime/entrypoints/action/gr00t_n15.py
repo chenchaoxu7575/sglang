@@ -5,6 +5,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import msgspec
+
 from sglang.multimodal_gen.configs.sample.gr00t_n15 import (
     ACTION_SPACES,
     PREPROCESSED_FIELDS,
@@ -51,13 +53,15 @@ def gr00t_n15_action_metadata(server_args: ServerArgs) -> dict[str, Any]:
         "runtime": {
             "materialize_dtype": config.materialize_dtype,
             "numerics_profile": config.numerics_profile,
+            "perf": msgspec.to_builtins(config.perf_config()),
             "parallelism": {"num_gpus": server_args.num_gpus},
         },
         "defaults": {
             "num_inference_steps": config.default_num_inference_steps,
             "action_space": "raw",
             "prefix_cache": False,
-            "cuda_graph": False,
+            "cuda_graph": config.enable_backbone_cuda_graph
+            or config.enable_action_cuda_graph,
         },
         "capabilities": {
             # One request = one batch of N observations, never merged with others.

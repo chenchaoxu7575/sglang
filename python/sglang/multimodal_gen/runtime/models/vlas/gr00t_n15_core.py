@@ -203,6 +203,16 @@ class UnpadInfo(msgspec.Struct, frozen=True):
     max_seqlen: int
 
 
+class BackbonePlan(msgspec.Struct, frozen=True, kw_only=True):
+    """Host-derived inputs of the backbone, so the forward needs no host sync."""
+
+    # Flat [B * S] positions of the image-context tokens, row-major.
+    image_slots: torch.Tensor
+    unpad: UnpadInfo | None
+    rope_cos: torch.Tensor
+    rope_sin: torch.Tensor
+
+
 def build_unpad_info(attention_mask: torch.Tensor) -> UnpadInfo | None:
     """None when nothing is padded; HF then calls the dense causal kernel."""
     if bool(attention_mask.all()):
@@ -492,17 +502,43 @@ class Qwen3TruncatedModel(nn.Module):
         )
         self.norm = _RMSNorm(cfg.llm_hidden_size, cfg.llm_rms_norm_eps)
 
+    def rope(
+        self, *, seq_len: int, device: torch.device, dtype: torch.dtype
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return rope_cos_sin(
+            seq_len=seq_len,
+            head_dim=self.cfg.llm_head_dim,
+            theta=self.cfg.llm_rope_theta,
+            device=device,
+            dtype=dtype,
+        )
+
     def forward(
         self, inputs_embeds: torch.Tensor, attention_mask: torch.Tensor
     ) -> torch.Tensor:
-        cos, sin = rope_cos_sin(
+        cos, sin = self.rope(
             seq_len=inputs_embeds.shape[1],
-            head_dim=self.cfg.llm_head_dim,
-            theta=self.cfg.llm_rope_theta,
             device=inputs_embeds.device,
             dtype=inputs_embeds.dtype,
         )
-        unpad = build_unpad_info(attention_mask)
+        return self.forward_planned(
+            inputs_embeds,
+            attention_mask,
+            unpad=build_unpad_info(attention_mask),
+            cos=cos,
+            sin=sin,
+        )
+
+    def forward_planned(
+        self,
+        inputs_embeds: torch.Tensor,
+        attention_mask: torch.Tensor,
+        *,
+        unpad: UnpadInfo | None,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+    ) -> torch.Tensor:
+        """`forward` with the host-dependent inputs precomputed (no host sync)."""
         x = inputs_embeds
         for layer in self.layers:
             x = layer(x, cos=cos, sin=sin, attention_mask=attention_mask, unpad=unpad)
@@ -529,17 +565,25 @@ class _DiffusersAttention(nn.Module):
         self.to_out = nn.ModuleList([nn.Linear(inner, query_dim)])
         self.attn = Attention(num_heads=heads, head_size=dim_head, causal=False)
 
+    def project_kv(self, context: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """[B, S, kv_dim] -> K, V as [B, S, heads, head_dim] views."""
+        shape = (context.shape[0], -1, self.heads, self.head_dim)
+        return self.to_k(context).view(shape), self.to_v(context).view(shape)
+
     def forward(
-        self, x: torch.Tensor, encoder_hidden_states: torch.Tensor | None = None
+        self,
+        x: torch.Tensor,
+        encoder_hidden_states: torch.Tensor | None = None,
+        *,
+        kv: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        context = x if encoder_hidden_states is None else encoder_hidden_states
-        batch = context.shape[0]
-        shape = (batch, -1, self.heads, self.head_dim)
-        out = self.attn(
-            self.to_q(x).view(shape),
-            self.to_k(context).view(shape),
-            self.to_v(context).view(shape),
-        )
+        """`kv` is `project_kv(encoder_hidden_states)` computed by the caller."""
+        if kv is None:
+            kv = self.project_kv(
+                x if encoder_hidden_states is None else encoder_hidden_states
+            )
+        batch = x.shape[0]
+        out = self.attn(self.to_q(x).view(batch, -1, self.heads, self.head_dim), *kv)
         return self.to_out[0](out.reshape(batch, -1, self.heads * self.head_dim))
 
 
@@ -615,9 +659,10 @@ class _BasicTransformerBlock(nn.Module):
         *,
         temb: torch.Tensor | None = None,
         encoder_hidden_states: torch.Tensor | None = None,
+        kv: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         normed = self.norm1(x, temb) if self.ada_norm else self.norm1(x)
-        x = self.attn1(normed, encoder_hidden_states) + x
+        x = self.attn1(normed, encoder_hidden_states, kv=kv) + x
         return self.ff(self.norm3(x)) + x
 
 
@@ -701,20 +746,40 @@ class CrossAttentionDiT(nn.Module):
         self.proj_out_1 = nn.Linear(inner, 2 * inner)
         self.proj_out_2 = nn.Linear(inner, cfg.dit_output_dim)
 
+    def is_cross_attention(self, idx: int) -> bool:
+        return not (idx % 2 == 1 and self.interleave)
+
+    def cross_kv(
+        self, encoder_hidden_states: torch.Tensor
+    ) -> tuple[tuple[torch.Tensor, torch.Tensor], ...]:
+        """K/V of every cross-attention block; constant across denoise steps."""
+        context = encoder_hidden_states.contiguous()
+        return tuple(
+            block.attn1.project_kv(context)
+            for idx, block in enumerate(self.transformer_blocks)
+            if self.is_cross_attention(idx)
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         encoder_hidden_states: torch.Tensor,
         timestep: torch.Tensor,
+        *,
+        cross_kv: tuple[tuple[torch.Tensor, torch.Tensor], ...] | None = None,
     ) -> torch.Tensor:
+        """`cross_kv` is `self.cross_kv(encoder_hidden_states)`, hoisted by the caller."""
         temb = self.timestep_encoder(timestep)
         x = hidden_states.contiguous()
         context = encoder_hidden_states.contiguous()
+        kv_iter = iter(cross_kv) if cross_kv is not None else None
         for idx, block in enumerate(self.transformer_blocks):
-            self_attn = idx % 2 == 1 and self.interleave
-            x = block(
-                x, temb=temb, encoder_hidden_states=None if self_attn else context
-            )
+            if not self.is_cross_attention(idx):
+                x = block(x, temb=temb)
+            elif kv_iter is None:
+                x = block(x, temb=temb, encoder_hidden_states=context)
+            else:
+                x = block(x, temb=temb, kv=next(kv_iter))
         shift, scale = self.proj_out_1(F.silu(temb)).chunk(2, dim=1)
         x = (
             F.layer_norm(x, (self.inner,), eps=1e-6) * (1 + scale[:, None])
@@ -723,14 +788,35 @@ class CrossAttentionDiT(nn.Module):
         return self.proj_out_2(x)
 
 
+class CategoryWeights(msgspec.Struct, frozen=True):
+    """Weights of one `_CategorySpecificLinear` gathered for a batch: [B, in, out]."""
+
+    weight: torch.Tensor
+    bias: torch.Tensor
+
+
 class _CategorySpecificLinear(nn.Module):
     def __init__(self, num_categories: int, input_dim: int, hidden_dim: int):
         super().__init__()
         self.W = nn.Parameter(torch.empty(num_categories, input_dim, hidden_dim))
         self.b = nn.Parameter(torch.empty(num_categories, hidden_dim))
 
-    def forward(self, x: torch.Tensor, cat_ids: torch.Tensor) -> torch.Tensor:
-        return torch.bmm(x, self.W[cat_ids]) + self.b[cat_ids].unsqueeze(1)
+    def gather(self, cat_ids: torch.Tensor) -> CategoryWeights:
+        return CategoryWeights(
+            weight=self.W[cat_ids], bias=self.b[cat_ids].unsqueeze(1)
+        )
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        cat_ids: torch.Tensor,
+        *,
+        weights: CategoryWeights | None = None,
+    ) -> torch.Tensor:
+        """`weights` is `self.gather(cat_ids)` hoisted by the caller."""
+        if weights is None:
+            weights = self.gather(cat_ids)
+        return torch.bmm(x, weights.weight) + weights.bias
 
 
 class _CategorySpecificMLP(nn.Module):
@@ -739,8 +825,19 @@ class _CategorySpecificMLP(nn.Module):
         self.layer1 = _CategorySpecificLinear(num_categories, input_dim, hidden)
         self.layer2 = _CategorySpecificLinear(num_categories, hidden, output)
 
-    def forward(self, x: torch.Tensor, cat_ids: torch.Tensor) -> torch.Tensor:
-        return self.layer2(F.relu(self.layer1(x, cat_ids)), cat_ids)
+    def gather(self, cat_ids: torch.Tensor) -> tuple[CategoryWeights, CategoryWeights]:
+        return tuple(layer.gather(cat_ids) for layer in (self.layer1, self.layer2))
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        cat_ids: torch.Tensor,
+        *,
+        weights: tuple[CategoryWeights, CategoryWeights] | None = None,
+    ) -> torch.Tensor:
+        w1, w2 = weights if weights is not None else (None, None)
+        hidden = F.relu(self.layer1(x, cat_ids, weights=w1))
+        return self.layer2(hidden, cat_ids, weights=w2)
 
 
 def action_time_sinusoid(timesteps: torch.Tensor, dim: int) -> torch.Tensor:
@@ -764,17 +861,39 @@ class _MultiEmbodimentActionEncoder(nn.Module):
         self.W2 = _CategorySpecificLinear(num_embodiments, 2 * hidden, hidden)
         self.W3 = _CategorySpecificLinear(num_embodiments, hidden, hidden)
 
-    def forward(
-        self, actions: torch.Tensor, timesteps: torch.Tensor, cat_ids: torch.Tensor
+    def time_embedding(
+        self, timesteps: torch.Tensor, *, horizon: int, dtype: torch.dtype
     ) -> torch.Tensor:
-        horizon = actions.shape[1]
-        a_emb = self.W1(actions, cat_ids)
+        """[B] buckets -> [B, horizon, hidden] in `dtype`; depends on t only."""
         tau = action_time_sinusoid(
             timesteps.unsqueeze(1).expand(-1, horizon), self.hidden
         )
-        x = torch.cat([a_emb, tau.to(dtype=a_emb.dtype)], dim=-1)
-        x = self.W2(x, cat_ids)
-        return self.W3(x * torch.sigmoid(x), cat_ids)
+        return tau.to(dtype=dtype)
+
+    def gather(
+        self, cat_ids: torch.Tensor
+    ) -> tuple[CategoryWeights, CategoryWeights, CategoryWeights]:
+        return tuple(layer.gather(cat_ids) for layer in (self.W1, self.W2, self.W3))
+
+    def forward(
+        self,
+        actions: torch.Tensor,
+        timesteps: torch.Tensor,
+        cat_ids: torch.Tensor,
+        *,
+        tau: torch.Tensor | None = None,
+        weights: tuple[CategoryWeights, ...] | None = None,
+    ) -> torch.Tensor:
+        """`tau` / `weights` are `time_embedding` / `gather` hoisted by the caller."""
+        w1, w2, w3 = weights if weights is not None else (None, None, None)
+        a_emb = self.W1(actions, cat_ids, weights=w1)
+        if tau is None:
+            tau = self.time_embedding(
+                timesteps, horizon=actions.shape[1], dtype=a_emb.dtype
+            )
+        x = torch.cat([a_emb, tau], dim=-1)
+        x = self.W2(x, cat_ids, weights=w2)
+        return self.W3(x * torch.sigmoid(x), cat_ids, weights=w3)
 
 
 class _ValueHead(nn.Module):
@@ -792,6 +911,15 @@ class _ValueHead(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.mlp(x)
+
+
+class DenoisePlan(msgspec.Struct, frozen=True, kw_only=True):
+    """Per-request, step-invariant tensors of `FlowMatchingActionHead.velocity`."""
+
+    # Per cross-attention block, K/V of vl_embs as [B, S, heads, head_dim].
+    cross_kv: tuple[tuple[torch.Tensor, torch.Tensor], ...]
+    encoder_weights: tuple[CategoryWeights, ...]
+    decoder_weights: tuple[CategoryWeights, ...]
 
 
 class FlowMatchingActionHead(nn.Module):
@@ -831,6 +959,17 @@ class FlowMatchingActionHead(nn.Module):
             else None
         )
 
+    def prepare_denoise(
+        self, vl_embs: torch.Tensor, embodiment_id: torch.Tensor
+    ) -> DenoisePlan:
+        """Step-invariant inputs of `velocity`, computed once per request with the
+        same ops `velocity` would run each step (bitwise equal)."""
+        return DenoisePlan(
+            cross_kv=self.model.cross_kv(vl_embs),
+            encoder_weights=self.action_encoder.gather(embodiment_id),
+            decoder_weights=self.action_decoder.gather(embodiment_id),
+        )
+
     def velocity(
         self,
         *,
@@ -839,9 +978,21 @@ class FlowMatchingActionHead(nn.Module):
         x_t: torch.Tensor,
         timestep: torch.Tensor,
         embodiment_id: torch.Tensor,
+        plan: DenoisePlan | None = None,
+        action_tau: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """One DiT evaluation; mirrors RLinf `sample_mean_var_val` up to `v_t`."""
-        action_features = self.action_encoder(x_t, timestep, embodiment_id)
+        """One DiT evaluation; mirrors RLinf `sample_mean_var_val` up to `v_t`.
+
+        `plan` / `action_tau` are `prepare_denoise` / `action_encoder.time_embedding`
+        hoisted out of the denoise loop by the caller.
+        """
+        action_features = self.action_encoder(
+            x_t,
+            timestep,
+            embodiment_id,
+            tau=action_tau,
+            weights=None if plan is None else plan.encoder_weights,
+        )
         if self.cfg.add_pos_embed:
             horizon = action_features.shape[1]
             action_features = (
@@ -849,9 +1000,18 @@ class FlowMatchingActionHead(nn.Module):
             )
         future = self.future_tokens.weight.unsqueeze(0).expand(vl_embs.shape[0], -1, -1)
         sa_embs = torch.cat((state_features, future, action_features), dim=1)
-        out = self.model(sa_embs, vl_embs, timestep)
+        out = self.model(
+            sa_embs,
+            vl_embs,
+            timestep,
+            cross_kv=None if plan is None else plan.cross_kv,
+        )
         # RLinf slices before decoding; gr00t get_action decodes all tokens first.
-        return self.action_decoder(out[:, -self.cfg.action_horizon :], embodiment_id)
+        return self.action_decoder(
+            out[:, -self.cfg.action_horizon :],
+            embodiment_id,
+            weights=None if plan is None else plan.decoder_weights,
+        )
 
     def value(
         self, vl_embs: torch.Tensor, state_features: torch.Tensor
@@ -881,20 +1041,61 @@ class GR00TN15CoreModel(nn.Module):
         """[N_img, 3, 224, 224] -> [N_img, 256, llm_hidden]."""
         return self.mlp1(self.vision(pixel_values))
 
+    def backbone_plan(
+        self,
+        *,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> BackbonePlan:
+        """Built from (normally CPU) token ids and mask; only H2D copies, no syncs."""
+        slots = torch.nonzero(
+            (input_ids == self.cfg.image_token_index).flatten(), as_tuple=False
+        ).flatten()
+        unpad = build_unpad_info(attention_mask)
+        if unpad is not None:
+            unpad = UnpadInfo(
+                indices=unpad.indices.to(device),
+                cu_seqlens=unpad.cu_seqlens.to(device),
+                max_seqlen=unpad.max_seqlen,
+            )
+        cos, sin = self.llm.rope(seq_len=input_ids.shape[1], device=device, dtype=dtype)
+        return BackbonePlan(
+            image_slots=slots.to(device), unpad=unpad, rope_cos=cos, rope_sin=sin
+        )
+
     def forward_backbone(
         self,
         *,
         pixel_values: torch.Tensor,
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor,
+        plan: BackbonePlan | None = None,
     ) -> torch.Tensor:
         """HF EagleBackbone.forward_eagle; images are scattered into IMG_CONTEXT slots
-        in row-major order, so pixel_values must be ordered sample-major."""
+        in row-major order, so pixel_values must be ordered sample-major.
+
+        With `plan` (from `backbone_plan`) the forward has no host syncs; the
+        scatter becomes an index_copy of the same rows.
+        """
         image_features = self.encode_images(pixel_values)
         embeds = self.llm.embed_tokens(input_ids)
-        slots = (input_ids == self.cfg.image_token_index).unsqueeze(-1)
-        embeds = embeds.masked_scatter(slots, image_features.to(embeds.dtype))
-        return self.llm(embeds, attention_mask)
+        if plan is None:
+            slots = (input_ids == self.cfg.image_token_index).unsqueeze(-1)
+            embeds = embeds.masked_scatter(slots, image_features.to(embeds.dtype))
+            return self.llm(embeds, attention_mask)
+        hidden = embeds.shape[-1]
+        embeds = embeds.view(-1, hidden).index_copy(
+            0, plan.image_slots, image_features.reshape(-1, hidden).to(embeds.dtype)
+        )
+        return self.llm.forward_planned(
+            embeds.view(input_ids.shape[0], -1, hidden),
+            attention_mask,
+            unpad=plan.unpad,
+            cos=plan.rope_cos,
+            sin=plan.rope_sin,
+        )
 
     def process_backbone(self, backbone_features: torch.Tensor) -> torch.Tensor:
         """vlln + vl_self_attention (unmasked: padded tokens take part)."""
@@ -989,6 +1190,9 @@ def build_core_model(
 
 
 __all__ = [
+    "BackbonePlan",
+    "CategoryWeights",
+    "DenoisePlan",
     "GR00TN15ArchConfig",
     "GR00TN15CoreModel",
     "build_core_model",

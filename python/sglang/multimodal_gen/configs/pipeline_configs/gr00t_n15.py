@@ -11,6 +11,9 @@ from sglang.multimodal_gen.configs.pipeline_configs.base import (
 from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config import (
     ModelDeploymentConfig,
 )
+from sglang.multimodal_gen.runtime.models.vlas.gr00t_n15_policy import (
+    GR00TN15PerfConfig,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.gr00t_n15_preprocess import (
     EMBODIMENT_LAYOUTS,
     GR00TN15ProcessorConfig,
@@ -56,6 +59,14 @@ class GR00TN15PipelineConfig(PipelineConfig):
     with_value_head: bool = False
     materialize_dtype: str = "bf16"
 
+    # Speedups, bitwise equal to eager; see GR00TN15PerfConfig.
+    hoist_invariants: bool = True
+    enable_backbone_cuda_graph: bool = True
+    backbone_cuda_graph_max_entries: int = 2
+    backbone_cuda_graph_min_repeats: int = 2
+    enable_action_cuda_graph: bool = True
+    action_cuda_graph_max_entries: int = 4
+
     def __post_init__(self) -> None:
         self._validate_gr00t_config()
 
@@ -76,6 +87,17 @@ class GR00TN15PipelineConfig(PipelineConfig):
             )
         if self.materialize_dtype not in _DTYPES:
             raise ValueError(f"materialize_dtype must be one of {sorted(_DTYPES)}")
+        self.perf_config().validate()
+
+    def perf_config(self) -> GR00TN15PerfConfig:
+        return GR00TN15PerfConfig(
+            hoist_invariants=self.hoist_invariants,
+            backbone_cuda_graph=self.enable_backbone_cuda_graph,
+            backbone_cuda_graph_max_entries=self.backbone_cuda_graph_max_entries,
+            backbone_cuda_graph_min_repeats=self.backbone_cuda_graph_min_repeats,
+            action_cuda_graph=self.enable_action_cuda_graph,
+            action_cuda_graph_max_entries=self.action_cuda_graph_max_entries,
+        )
 
     @property
     def image_keys(self) -> tuple[str, ...]:

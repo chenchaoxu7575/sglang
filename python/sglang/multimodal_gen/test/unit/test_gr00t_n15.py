@@ -24,6 +24,7 @@ from sglang.multimodal_gen.runtime.models.vlas.gr00t_n15_core import (
     map_checkpoint_key,
 )
 from sglang.multimodal_gen.runtime.models.vlas.gr00t_n15_policy import (
+    GR00TN15PerfConfig,
     GR00TN15PolicyModel,
     GR00TN15SdeConfig,
     flow_step_mean_std,
@@ -571,7 +572,9 @@ def _tiny_decoder() -> GR00TN15ActionDecoder:
     )
 
 
-def _run_stages(policy, observation: GR00TN15Observation, **parameters) -> dict:
+def _run_stages(
+    policy, observation: GR00TN15Observation, *, runtime=None, **parameters
+) -> dict:
     tensors = {
         name: getattr(observation, name).numpy()
         for name in (
@@ -589,7 +592,7 @@ def _run_stages(policy, observation: GR00TN15Observation, **parameters) -> dict:
         "request_id": "r",
         "input": {"observation": tensors},
         "parameters": parameters,
-        "runtime": {"output_format": "numpy"},
+        "runtime": {"output_format": "numpy", **(runtime or {})},
     }
     server_args = _server_args()
     req = prepare_request(
@@ -784,3 +787,291 @@ def test_model_inputs_replay_the_sample():
 
 def test_denoise_stage_advertises_action_rollout():
     assert GR00TN15DenoiseStage.supports_action_rollout is True
+
+
+# ===== M4 inference speedups: tier 1 is bitwise equal to the eager path =====
+
+
+def _rlinf_flow_step(x_t, v_t, *, step, num_steps, sde):
+    """Verbatim pre-M4 `flow_step_mean_std` (RLinf `sample_mean_var_val`)."""
+    batch = x_t.shape[0]
+    device = x_t.device
+    idx = torch.tensor(step).expand(batch)
+    timesteps = torch.linspace(0, 1, num_steps + 1, device=device, dtype=x_t.dtype)
+    t_input = timesteps[idx][:, None, None].expand_as(x_t)
+    delta = (timesteps[idx + 1] - timesteps[idx])[:, None, None].expand_as(x_t)
+    x0_pred = x_t - v_t * t_input
+    x1_pred = x_t + v_t * (1 - t_input)
+    method = "eval" if sde is None or step not in sde.sde_steps else sde.noise_method
+    if method == "eval":
+        x0_weight = 1 - (t_input + delta)
+        x1_weight = t_input + delta
+        std = torch.zeros_like(t_input)
+    elif method == "flow_sde":
+        noise_level = torch.tensor(sde.noise_level).to(device)
+        safe_t = torch.where(timesteps == 0, timesteps[1], timesteps)
+        sigmas = noise_level * torch.sqrt((1 - timesteps) / safe_t)[:-1]
+        sigma_i = sigmas[idx][:, None, None].expand_as(x_t)
+        x0_weight = (
+            torch.ones_like(t_input)
+            - (t_input + delta)
+            - sigma_i**2 * delta / (2 * (1 - t_input))
+        )
+        x1_weight = t_input + delta
+        std = torch.sqrt(delta) * sigma_i
+    else:
+        noise_level = torch.tensor(sde.noise_level).to(device)
+        cos_term = torch.cos(torch.pi * noise_level / 2).to(device)
+        sin_term = torch.sin(torch.pi * noise_level / 2).to(device)
+        x0_weight = (torch.ones_like(t_input) - (t_input + delta)) * cos_term
+        x1_weight = t_input + delta
+        std = (1 - (t_input + delta)) * sin_term
+    return x0_pred * x0_weight + x1_pred * x1_weight, std
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("method", [None, "flow_sde", "flow_cps"])
+def test_flow_step_factors_match_rlinf_bitwise(dtype, method):
+    gen = torch.Generator().manual_seed(5)
+    x, v = (torch.randn(3, 4, 6, generator=gen).to(dtype) for _ in range(2))
+    sde = (
+        None
+        if method is None
+        else GR00TN15SdeConfig(
+            noise_method=method, noise_level=0.7, sde_steps=(0, 2, 3)
+        )
+    )
+    for step in range(4):
+        mean, std = flow_step_mean_std(x, v, step=step, num_steps=4, sde=sde)
+        ref_mean, ref_std = _rlinf_flow_step(x, v, step=step, num_steps=4, sde=sde)
+        assert torch.equal(mean, ref_mean) and torch.equal(std, ref_std)
+
+
+def _padded_observation(
+    batch: int, *, seq_len: int = 14, embodiment: list[int] | None = None, seed: int = 0
+) -> GR00TN15Observation:
+    """Left-padded rows of different lengths (the batch-longest prompt has no pad)."""
+    gen = torch.Generator().manual_seed(seed)
+    image_tokens = TINY.num_image_tokens
+    ids = torch.randint(0, 50, (batch, seq_len), generator=gen)
+    mask = torch.ones(batch, seq_len, dtype=torch.long)
+    for b in range(batch):
+        pad = b % 3
+        mask[b, :pad] = 0
+        ids[b, pad + 1 : pad + 1 + image_tokens] = TINY.image_token_index
+    return GR00TN15Observation(
+        prompt=[""] * batch,
+        pixel_values=torch.rand(batch, 3, 28, 28, generator=gen) * 2 - 1,
+        input_ids=ids,
+        attention_mask=mask,
+        state=torch.rand(batch, 1, TINY.max_state_dim, generator=gen),
+        state_mask=torch.ones(batch, 1, TINY.max_state_dim, dtype=torch.bool),
+        embodiment_id=torch.tensor(embodiment or [2] * batch),
+        noise=torch.randn(batch, TINY.action_horizon, TINY.action_dim, generator=gen),
+        step_noise=torch.randn(
+            batch, 4, TINY.action_horizon, TINY.action_dim, generator=gen
+        ),
+        batch_size=batch,
+        num_cameras=1,
+    )
+
+
+def _policy(dtype=torch.float32, perf: GR00TN15PerfConfig | None = None):
+    core = _random_model().to(dtype)
+    return GR00TN15PolicyModel(
+        core, model_path="", device=torch.device("cpu"), perf=perf
+    )
+
+
+def _run_policy(policy, obs, *, sde, use_step_noise: bool, seed: int = 11):
+    context = policy.encode_prefix(obs)
+    generator = torch.Generator().manual_seed(seed)
+    result = policy.sample_actions(
+        context,
+        noise=obs.noise,
+        step_noise=obs.step_noise if use_step_noise else None,
+        sde=sde,
+        generator=generator,
+        compute_value=True,
+    )
+    return {
+        "vl_embs": context.vl_embs,
+        "state_features": context.state_features,
+        "backbone": context.backbone_features,
+        "actions": result.actions,
+        "chains": result.chains,
+        "velocities": torch.stack(result.velocities, 1),
+        "log_probs": result.log_probs,
+        "value": result.value,
+    }
+
+
+_MODES = {
+    "eval": (None, False),
+    "rl_flow_sde_step_noise": (
+        GR00TN15SdeConfig(
+            noise_method="flow_sde", noise_level=0.5, sde_steps=(0, 1, 2, 3)
+        ),
+        True,
+    ),
+    "rl_flow_cps_generator": (
+        GR00TN15SdeConfig(noise_method="flow_cps", noise_level=0.5, sde_steps=(1, 3)),
+        False,
+    ),
+}
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("mode", sorted(_MODES))
+@pytest.mark.parametrize("batch", [1, 4])
+def test_tier1_outputs_are_bitwise_equal_to_eager(dtype, mode, batch):
+    sde, use_step_noise = _MODES[mode]
+    obs = _padded_observation(batch)
+    eager = _run_policy(
+        _policy(dtype, GR00TN15PerfConfig.eager()),
+        obs,
+        sde=sde,
+        use_step_noise=use_step_noise,
+    )
+    fast = _run_policy(_policy(dtype), obs, sde=sde, use_step_noise=use_step_noise)
+    for name, ref in eager.items():
+        assert torch.equal(fast[name], ref), name
+
+
+def test_backbone_plan_and_hoisted_velocity_match_per_call_paths():
+    policy = _policy()
+    core = policy.core
+    obs = _padded_observation(3)
+    backbone = core.forward_backbone(
+        pixel_values=obs.pixel_values,
+        input_ids=obs.input_ids,
+        attention_mask=obs.attention_mask,
+    )
+    planned = core.forward_backbone(
+        pixel_values=obs.pixel_values,
+        input_ids=obs.input_ids,
+        attention_mask=obs.attention_mask,
+        plan=core.backbone_plan(
+            input_ids=obs.input_ids,
+            attention_mask=obs.attention_mask,
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+        ),
+    )
+    assert torch.equal(planned, backbone)
+    head = core.action_head
+    vl_embs = core.process_backbone(backbone)
+    state_features = core.encode_state(obs.state, obs.embodiment_id)
+    timestep = torch.full((3,), 500)
+    kwargs = dict(
+        vl_embs=vl_embs,
+        state_features=state_features,
+        x_t=obs.noise,
+        timestep=timestep,
+        embodiment_id=obs.embodiment_id,
+    )
+    hoisted = head.velocity(
+        **kwargs,
+        plan=head.prepare_denoise(vl_embs, obs.embodiment_id),
+        action_tau=head.action_encoder.time_embedding(
+            timestep, horizon=TINY.action_horizon, dtype=torch.float32
+        ),
+    )
+    assert torch.equal(hoisted, head.velocity(**kwargs))
+
+
+def test_step_tables_are_cached_per_shape_and_sde():
+    policy = _policy()
+    sde = GR00TN15SdeConfig(noise_method="flow_sde", sde_steps=(0,))
+    a = policy.step_tables(batch=2, num_steps=4, sde=sde)
+    assert policy.step_tables(batch=2, num_steps=4, sde=sde) is a
+    assert policy.step_tables(batch=2, num_steps=4, sde=None) is not a
+    assert a.timesteps.tolist() == [[0, 0], [250, 250], [500, 500], [750, 750]]
+    assert a.action_tau.shape == (4, 2, TINY.action_horizon, TINY.input_embedding_dim)
+
+
+class _ReplayingGraphRunner:
+    """CPU stand-in for VLATensorGraphRunner: keeps the first `fn` per signature
+    and replays it on later inputs, so request state baked into the closure
+    (instead of read from the arguments) shows up as a mismatch."""
+
+    def __init__(self):
+        self.enabled = True
+        self.entries = {}
+        self.replays = 0
+
+    def run(self, fn, inputs, *, key=None):
+        signature = (key, tuple((tuple(t.shape), t.dtype) for t in inputs))
+        if signature in self.entries:
+            self.replays += 1
+        captured = self.entries.setdefault(signature, fn)
+        return tuple(captured(*(t.clone() for t in inputs)))
+
+
+def test_graph_closures_read_only_their_arguments():
+    sde, _ = _MODES["rl_flow_sde_step_noise"]
+    reference = _policy(perf=GR00TN15PerfConfig.eager())
+    policy = _policy(perf=GR00TN15PerfConfig(backbone_cuda_graph_min_repeats=1))
+    policy._backbone_graphs = _ReplayingGraphRunner()
+    policy._action_graphs = _ReplayingGraphRunner()
+    for seed in (0, 1, 2):
+        obs = _padded_observation(3, seed=seed)
+        got = _run_policy(policy, obs, sde=sde, use_step_noise=True)
+        want = _run_policy(reference, obs, sde=sde, use_step_noise=True)
+        for name, ref in want.items():
+            assert torch.equal(got[name], ref), (seed, name)
+    assert policy._backbone_graphs.replays == 2
+    assert policy._action_graphs.replays == 2
+
+
+def test_backbone_graph_waits_for_repeated_signature_and_honors_request_flag():
+    policy = _policy(perf=GR00TN15PerfConfig(backbone_cuda_graph_min_repeats=2))
+    policy._backbone_graphs = _ReplayingGraphRunner()
+    policy._action_graphs = _ReplayingGraphRunner()
+    obs = _padded_observation(2)
+    policy.encode_prefix(obs)
+    assert not policy._backbone_graphs.entries
+    policy.encode_prefix(obs)
+    assert len(policy._backbone_graphs.entries) == 1
+    policy.sample_actions(
+        policy.encode_prefix(obs, use_cuda_graph=False),
+        noise=obs.noise,
+        use_cuda_graph=False,
+    )
+    assert policy._backbone_graphs.replays == 0
+    assert not policy._action_graphs.entries
+
+
+def test_cuda_graphs_are_off_on_cpu_and_require_hoisting():
+    assert not _policy()._backbone_graphs.enabled
+    assert not _policy()._action_graphs.enabled
+    with pytest.raises(ValueError, match="require hoist_invariants"):
+        GR00TN15PerfConfig(hoist_invariants=False).validate()
+    with pytest.raises(ValueError, match="require hoist_invariants"):
+        _tiny_pipeline_config(hoist_invariants=False)
+    perf = _tiny_pipeline_config(enable_action_cuda_graph=False).perf_config()
+    assert not perf.action_cuda_graph and perf.backbone_cuda_graph
+
+
+def test_stage_forwards_the_request_cuda_graph_flag(monkeypatch):
+    policy = _tiny_policy()
+    seen = []
+    encode, sample = policy.encode_prefix, policy.sample_actions
+    monkeypatch.setattr(
+        policy,
+        "encode_prefix",
+        lambda obs, **kw: (seen.append(("prefix", kw)), encode(obs, **kw))[1],
+    )
+    monkeypatch.setattr(
+        policy,
+        "sample_actions",
+        lambda ctx, **kw: (
+            seen.append(("denoise", kw["use_cuda_graph"])),
+            sample(ctx, **kw),
+        )[1],
+    )
+    _run_stages(policy, _observation(batch=1), runtime={"cuda_graph": False})
+    assert seen == [("prefix", {"use_cuda_graph": False}), ("denoise", False)]
+    seen.clear()
+    _run_stages(policy, _observation(batch=1))
+    assert seen == [("prefix", {"use_cuda_graph": True}), ("denoise", True)]
