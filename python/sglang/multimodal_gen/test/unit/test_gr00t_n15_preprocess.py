@@ -278,6 +278,26 @@ def test_device_preprocessor_matches_cpu_path(tmp_path, monkeypatch):
         assert x.dtype == y.dtype and torch.equal(x, y), name
 
 
+@needs_cuda
+def test_model_inputs_from_the_overlapped_copy_are_the_device_pixels(
+    tmp_path, monkeypatch
+):
+    """RL replays from returned model inputs; they must equal what the model consumed."""
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.gr00t_n15 import (
+        model_inputs_per_input,
+        start_host_copy,
+    )
+
+    gpu = _preprocessor(tmp_path, monkeypatch, device=torch.device("cuda"))
+    obs = gpu(_raw(4, ["pick up the bowl", "place it on the plate"]))
+    pending = start_host_copy(obs.pixel_values)
+    torch.cuda._sleep(1_000_000)  # keep the main stream busy past the copy launch
+    records = model_inputs_per_input(obs, "numpy", host_pixel_values=pending)
+    returned = torch.from_numpy(np.stack([r["pixel_values"] for r in records]))
+    assert returned.dtype == torch.float32
+    assert torch.equal(returned.flatten(0, 1), obs.pixel_values.cpu())
+
+
 def test_device_preprocessor_rejects_non_cuda_device(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="needs CUDA"):
         _preprocessor(tmp_path, monkeypatch, device=torch.device("cpu"))

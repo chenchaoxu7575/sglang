@@ -7,9 +7,11 @@ N observations stay one batch end to end; there is no grouping across requests.
 
 from __future__ import annotations
 
+import functools
 import time
 from typing import Any, Callable
 
+import msgspec
 import numpy as np
 import torch
 
@@ -48,6 +50,38 @@ def _cuda_graph_enabled(batch: Req) -> bool:
     return bool(vla_options(batch).get("enable_cuda_graph", True))
 
 
+@functools.cache
+def _copy_stream(device: torch.device) -> torch.cuda.Stream:
+    return torch.cuda.Stream(device=device)
+
+
+class HostCopy(msgspec.Struct, frozen=True):
+    """A device -> pinned host copy running on a side stream."""
+
+    tensor: torch.Tensor
+    done: torch.cuda.Event
+
+    def wait(self) -> torch.Tensor:
+        self.done.synchronize()
+        return self.tensor
+
+
+def start_host_copy(tensor: torch.Tensor) -> HostCopy | torch.Tensor:
+    """Start copying a CUDA tensor to pinned memory, overlapped with later work."""
+    if tensor.device.type != "cuda":
+        return tensor
+    host = torch.empty(tensor.shape, dtype=tensor.dtype, pin_memory=True)
+    stream = _copy_stream(tensor.device)
+    stream.wait_stream(torch.cuda.current_stream(tensor.device))
+    with torch.cuda.stream(stream):
+        # Keeps the allocator from handing the source to main-stream work early.
+        tensor.record_stream(stream)
+        host.copy_(tensor, non_blocking=True)
+        done = torch.cuda.Event()
+        done.record(stream)
+    return HostCopy(tensor=host, done=done)
+
+
 class GR00TN15PrefixStage(PipelineStage):
     def __init__(self, policy_model: GR00TN15PolicyModel):
         super().__init__()
@@ -60,6 +94,12 @@ class GR00TN15PrefixStage(PipelineStage):
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
         start = time.perf_counter()
         state = vla_state(batch)
+        if vla_options(batch).get("return_model_inputs"):
+            # Device-preprocessed pixels go back to the client; copy them while
+            # the model runs instead of in postprocess.
+            state["host_pixel_values"] = start_host_copy(
+                state["observation_batch"].pixel_values
+            )
         state["prefix_context"] = self.policy_model.encode_prefix(
             state["observation_batch"], use_cuda_graph=_cuda_graph_enabled(batch)
         )
@@ -122,11 +162,18 @@ def _to_output(array: torch.Tensor | np.ndarray, output_format: str) -> Any:
 
 
 def model_inputs_per_input(
-    observation: GR00TN15Observation, output_format: str
+    observation: GR00TN15Observation,
+    output_format: str,
+    *,
+    host_pixel_values: HostCopy | torch.Tensor | None = None,
 ) -> list[dict[str, Any]]:
     """Per input, the preprocessed tensors in their dtype; images are [cameras, 3, H, W]."""
     batch = observation.batch_size
     pixels = observation.pixel_values
+    if isinstance(host_pixel_values, HostCopy):
+        pixels = host_pixel_values.wait()
+    elif host_pixel_values is not None:
+        pixels = host_pixel_values
     fields = {
         "pixel_values": pixels.reshape(
             batch, observation.num_cameras, *pixels.shape[1:]
@@ -194,8 +241,11 @@ class GR00TN15PostprocessStage(PipelineStage):
         if options.get("return_value"):
             extras["value"] = _to_output(result.value, output_format)
         if options.get("return_model_inputs"):
+            state = vla_state(batch)
             extras["model_inputs"] = model_inputs_per_input(
-                vla_state(batch)["observation_batch"], output_format
+                state["observation_batch"],
+                output_format,
+                host_pixel_values=state.get("host_pixel_values"),
             )
         return vla_output_batch(
             batch,
