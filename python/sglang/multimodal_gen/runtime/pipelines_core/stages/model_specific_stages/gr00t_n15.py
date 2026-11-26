@@ -30,6 +30,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.g
     GR00TN15ActionDecoder,
     GR00TN15Observation,
     libero_env_action,
+    pixel_fingerprint,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.vla import (
     synchronize_vla_action_tensor,
@@ -94,14 +95,19 @@ class GR00TN15PrefixStage(PipelineStage):
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
         start = time.perf_counter()
         state = vla_state(batch)
-        if vla_options(batch).get("return_model_inputs"):
-            # Device-preprocessed pixels go back to the client; copy them while
-            # the model runs instead of in postprocess.
-            state["host_pixel_values"] = start_host_copy(
-                state["observation_batch"].pixel_values
-            )
+        options = vla_options(batch)
+        observation = state["observation_batch"]
+        if options.get("return_model_inputs"):
+            if options.get("return_pixel_values", True):
+                # Device-preprocessed pixels go back to the client; copy them while
+                # the model runs instead of in postprocess.
+                state["host_pixel_values"] = start_host_copy(observation.pixel_values)
+            else:
+                state["pixel_fingerprint"] = pixel_fingerprint(
+                    observation.pixel_values, observation.batch_size
+                )
         state["prefix_context"] = self.policy_model.encode_prefix(
-            state["observation_batch"], use_cuda_graph=_cuda_graph_enabled(batch)
+            observation, use_cuda_graph=_cuda_graph_enabled(batch)
         )
         state["cache"] = {"hit": False, "scope": "request", "mode": "disabled"}
         vla_timings(batch)["prefix_ms"] = (time.perf_counter() - start) * 1000
@@ -166,18 +172,27 @@ def model_inputs_per_input(
     output_format: str,
     *,
     host_pixel_values: HostCopy | torch.Tensor | None = None,
+    pixel_fingerprint: torch.Tensor | None = None,
 ) -> list[dict[str, Any]]:
-    """Per input, the preprocessed tensors in their dtype; images are [cameras, 3, H, W]."""
+    """Per input, the preprocessed tensors in their dtype; images are [cameras, 3, H, W].
+
+    With `pixel_fingerprint` ([B, 2] int64) it replaces `pixel_values`.
+    """
     batch = observation.batch_size
-    pixels = observation.pixel_values
-    if isinstance(host_pixel_values, HostCopy):
-        pixels = host_pixel_values.wait()
-    elif host_pixel_values is not None:
-        pixels = host_pixel_values
-    fields = {
-        "pixel_values": pixels.reshape(
-            batch, observation.num_cameras, *pixels.shape[1:]
-        ),
+    if pixel_fingerprint is not None:
+        fields = {"pixel_fingerprint": pixel_fingerprint}
+    else:
+        pixels = observation.pixel_values
+        if isinstance(host_pixel_values, HostCopy):
+            pixels = host_pixel_values.wait()
+        elif host_pixel_values is not None:
+            pixels = host_pixel_values
+        fields = {
+            "pixel_values": pixels.reshape(
+                batch, observation.num_cameras, *pixels.shape[1:]
+            )
+        }
+    fields |= {
         "input_ids": observation.input_ids,
         "attention_mask": observation.attention_mask,
         "state": observation.state,
@@ -246,6 +261,7 @@ class GR00TN15PostprocessStage(PipelineStage):
                 state["observation_batch"],
                 output_format,
                 host_pixel_values=state.get("host_pixel_values"),
+                pixel_fingerprint=state.get("pixel_fingerprint"),
             )
         return vla_output_batch(
             batch,

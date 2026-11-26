@@ -261,6 +261,32 @@ def eagle_pixel_values(frames_uint8: torch.Tensor) -> torch.Tensor:
     return (frames_uint8.to(torch.float32) - 127.5) / 127.5
 
 
+# Weights i % FINGERPRINT_PERIOD + 1 keep |sum(bits * w)| < 2**63 for up to 2**20
+# values per sample. RLinf's GR00T SGLang adapter computes the same function.
+FINGERPRINT_PERIOD = 4093
+_FINGERPRINT_MAX_VALUES = 1 << 20
+
+
+def pixel_fingerprint(pixel_values: torch.Tensor, batch_size: int) -> torch.Tensor:
+    """Per-sample [sum(bits), sum(bits * w)] of fp32 pixels, int64 [batch_size, 2].
+
+    `bits` is the int32 view of each value and w_i = i % FINGERPRINT_PERIOD + 1 over
+    the sample's flattened values. Integer sums are exact, so the result is the
+    same on any device; a change of any single value changes the first sum.
+    """
+    if pixel_values.dtype != torch.float32:
+        raise ValueError(f"Fingerprint needs fp32 pixels, got {pixel_values.dtype}")
+    bits = pixel_values.reshape(batch_size, -1).view(torch.int32).to(torch.int64)
+    count = bits.shape[1]
+    if count > _FINGERPRINT_MAX_VALUES:
+        raise ValueError(
+            f"Fingerprint supports up to {_FINGERPRINT_MAX_VALUES} values per sample, "
+            f"got {count}"
+        )
+    weights = torch.arange(count, device=bits.device) % FINGERPRINT_PERIOD + 1
+    return torch.stack([bits.sum(dim=1), (bits * weights).sum(dim=1)], dim=1)
+
+
 def build_prompt(task: str, *, num_images: int, tokens_per_image: int) -> str:
     """Eagle qwen3-chat template with `<image-k>` expanded by the Eagle processor."""
     images = "".join(
@@ -651,4 +677,5 @@ __all__ = [
     "libero_env_action",
     "load_eagle_tokenizer",
     "load_embodiment_stats",
+    "pixel_fingerprint",
 ]

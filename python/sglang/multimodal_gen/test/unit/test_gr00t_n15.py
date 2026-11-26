@@ -785,6 +785,40 @@ def test_model_inputs_replay_the_sample():
     )
 
 
+def test_model_inputs_without_pixels_carry_their_fingerprint():
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.gr00t_n15_preprocess import (
+        pixel_fingerprint,
+    )
+
+    policy = _tiny_policy()
+    obs = _observation(batch=3)
+    rollout = dict(
+        action_space="normalized",
+        sde_steps=[1],
+        noise_seed=5,
+        return_chains=True,
+        return_log_probs=True,
+        return_model_inputs=True,
+    )
+    full = _run_stages(policy, obs, **rollout)
+    lean = _run_stages(policy, obs, **rollout, return_pixel_values=False)
+    assert np.array_equal(full["actions"], lean["actions"])
+    for key in ("chains", "log_probs"):
+        assert np.array_equal(full["extras"][key], lean["extras"][key])
+    expected = pixel_fingerprint(obs.pixel_values, 3).numpy()
+    for i, (with_pixels, without) in enumerate(
+        zip(full["extras"]["model_inputs"], lean["extras"]["model_inputs"])
+    ):
+        assert set(without) == set(with_pixels) - {"pixel_values"} | {
+            "pixel_fingerprint"
+        }
+        assert np.array_equal(without["pixel_fingerprint"], expected[i])
+        for name in set(without) - {"pixel_fingerprint"}:
+            assert np.array_equal(without[name], with_pixels[name]), name
+    record = action_generation_response(lean, _server_args())["data"][1]
+    assert record["model_inputs"]["pixel_fingerprint"] == expected[1].tolist()
+
+
 def test_denoise_stage_advertises_action_rollout():
     assert GR00TN15DenoiseStage.supports_action_rollout is True
 

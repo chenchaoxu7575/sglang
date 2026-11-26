@@ -19,6 +19,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.g
     GR00TN15ProcessorConfig,
     eagle_frames,
     eagle_pixel_values,
+    pixel_fingerprint,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.gr00t_n15_preprocess_gpu import (
     AccumulateMode,
@@ -318,3 +319,52 @@ def test_gpu_preprocess_is_default_and_falls_back_off_cuda():
         is None
     )
     assert preprocess_device(config, cuda) == cuda
+
+
+# ===== Pixel fingerprint: RL clients that rebuild the pixels check them with it =====
+
+
+def _fingerprint_pixels() -> torch.Tensor:
+    """Two samples x two cameras; RLinf's GR00T SGLang adapter test uses the same frames."""
+    count = 2 * 2 * 3 * 224 * 224
+    frames = ((torch.arange(count) * 7) % 251).to(torch.uint8)
+    return eagle_pixel_values(frames.reshape(4, 3, 224, 224))
+
+
+def test_pixel_fingerprint_values_are_shared_with_rlinf():
+    fingerprint = pixel_fingerprint(_fingerprint_pixels(), 2)
+    assert fingerprint.dtype == torch.int64
+    assert fingerprint.tolist() == [
+        [-12804788565650, -26141431530674901],
+        [-12800459780748, -26136164565561758],
+    ]
+
+
+@pytest.mark.parametrize("index", [0, 150_000, 301_055, 301_056, 602_111])
+def test_pixel_fingerprint_catches_one_ulp_in_one_value(index):
+    pixels = _fingerprint_pixels()
+    base = pixel_fingerprint(pixels, 2)
+    bumped = pixels.clone().flatten()
+    bumped[index] = torch.nextafter(bumped[index], torch.tensor(2.0))
+    changed = pixel_fingerprint(bumped.reshape(pixels.shape), 2)
+    sample = index // 301_056
+    assert not torch.equal(changed[sample], base[sample])
+    assert torch.equal(changed[1 - sample], base[1 - sample])
+
+
+def test_pixel_fingerprint_catches_two_swapped_values():
+    pixels = _fingerprint_pixels().flatten()
+    assert pixels[10] != pixels[20]
+    swapped = pixels.clone()
+    swapped[10], swapped[20] = pixels[20], pixels[10]
+    base = pixel_fingerprint(pixels.reshape(4, 3, 224, 224), 2)
+    changed = pixel_fingerprint(swapped.reshape(4, 3, 224, 224), 2)
+    assert changed[0, 0] == base[0, 0] and changed[0, 1] != base[0, 1]
+
+
+@needs_cuda
+def test_pixel_fingerprint_is_device_independent():
+    pixels = _fingerprint_pixels()
+    assert torch.equal(
+        pixel_fingerprint(pixels.cuda(), 2).cpu(), pixel_fingerprint(pixels, 2)
+    )
