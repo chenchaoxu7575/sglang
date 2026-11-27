@@ -6,6 +6,8 @@ Numerical parity with the HF reference is checked offline by
 """
 
 import json
+import random
+from collections import OrderedDict
 from types import SimpleNamespace
 
 import pytest
@@ -39,6 +41,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.g
     unnormalize,
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.multimodal_gen.runtime.vla.cuda_graph import VLATensorGraphRunner
 
 TINY = GR00TN15ArchConfig(
     vision_hidden_size=32,
@@ -1088,6 +1091,145 @@ def test_cuda_graphs_are_off_on_cpu_and_require_hoisting():
     ).perf_config()
     assert not perf.action_cuda_graph and perf.backbone_cuda_graph
     assert perf.uniform_embodiment_gemm and not perf.torch_compile
+
+
+# Public N1.5 widths with one layer per stack: GEMMs and buffers are the real sizes.
+_GPU_ARCH = GR00TN15ArchConfig(
+    vision_num_layers=1,
+    llm_num_layers=1,
+    vl_sa_num_layers=1,
+    dit_num_layers=2,
+    llm_vocab_size=1024,
+    image_token_index=1000,
+)
+
+
+def _gpu_observation(batch: int, *, seq_len: int = 570) -> GR00TN15Observation:
+    cfg = _GPU_ARCH
+    gen = torch.Generator().manual_seed(batch)
+    ids = torch.randint(0, 900, (batch, seq_len), generator=gen)
+    mask = torch.ones(batch, seq_len, dtype=torch.long)
+    for b in range(batch):
+        pad = (b * 7) % 11
+        mask[b, :pad] = 0
+        ids[b, pad + 10 : pad + 10 + 2 * cfg.num_image_tokens] = cfg.image_token_index
+    return GR00TN15Observation(
+        prompt=[""] * batch,
+        pixel_values=torch.rand(batch * 2, 3, 224, 224, generator=gen) * 2 - 1,
+        input_ids=ids,
+        attention_mask=mask,
+        state=torch.rand(batch, 1, cfg.max_state_dim, generator=gen),
+        state_mask=torch.ones(batch, 1, cfg.max_state_dim, dtype=torch.bool),
+        embodiment_id=torch.full((batch,), 31),
+        noise=torch.randn(batch, cfg.action_horizon, cfg.action_dim, generator=gen),
+        step_noise=torch.randn(
+            batch, 4, cfg.action_horizon, cfg.action_dim, generator=gen
+        ),
+        batch_size=batch,
+        num_cameras=2,
+    )
+
+
+def _lru_counts(keys: list, capacity: int, min_repeats: int = 1) -> dict[str, int]:
+    """Reference LRU over `keys`; a key is admitted on its `min_repeats`-th sighting."""
+    entries, sightings = OrderedDict(), {}
+    counts = {"captures": 0, "evictions": 0, "hits": 0, "hits_after_eviction": 0}
+    captured_after_eviction = set()
+    for key in keys:
+        sightings[key] = sightings.get(key, 0) + 1
+        if key in entries:
+            entries.move_to_end(key)
+            counts["hits"] += 1
+            counts["hits_after_eviction"] += key in captured_after_eviction
+            continue
+        if sightings[key] < min_repeats:
+            continue
+        if len(entries) == capacity:
+            entries.popitem(last=False)
+            counts["evictions"] += 1
+            captured_after_eviction.add(key)
+        entries[key] = None
+        counts["captures"] += 1
+    return counts
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_graph_cache_eviction_keeps_every_replay_bitwise_equal_to_eager(monkeypatch):
+    """Cycling more (SDE step, batch) signatures than the graph caches hold must not
+    fault, and every replay, also of graphs captured after an eviction, stays bitwise
+    equal to the eager path."""
+    monkeypatch.setattr(
+        core_mod,
+        "_ATTENTION_BACKENDS",
+        frozenset({AttentionBackendEnum.FA, AttentionBackendEnum.TORCH_SDPA}),
+    )
+    device = torch.device("cuda")
+    core = build_core_model(
+        _GPU_ARCH, device=device, dtype=torch.bfloat16, with_value_head=True
+    )
+    gen = torch.Generator(device=device).manual_seed(0)
+    with torch.no_grad():
+        for param in core.parameters():
+            param.copy_(torch.randn(param.shape, generator=gen, device=device) * 0.02)
+    perf = GR00TN15PerfConfig(
+        action_cuda_graph_max_entries=4, backbone_cuda_graph_max_entries=2
+    )
+    fast = GR00TN15PolicyModel(core, model_path="", device=device, perf=perf)
+    eager = GR00TN15PolicyModel(
+        core, model_path="", device=device, perf=GR00TN15PerfConfig.eager()
+    )
+    rng = random.Random(0)
+    # RLinf draws one SDE step per request; batch sizes change between phases.
+    requests = [(batch, rng.randrange(4)) for batch in (1, 8, 32) for _ in range(25)]
+    observations = {batch: _gpu_observation(batch) for batch, _ in requests}
+    for batch, step in requests:
+        sde = GR00TN15SdeConfig(noise_method="flow_sde", sde_steps=(step,))
+        got = _run_policy(fast, observations[batch], sde=sde, use_step_noise=True)
+        ref = _run_policy(eager, observations[batch], sde=sde, use_step_noise=True)
+        torch.cuda.synchronize()
+        for name, value in ref.items():
+            assert torch.equal(got[name], value), (batch, step, name)
+
+    action = _lru_counts(requests, capacity=4)
+    backbone = _lru_counts([batch for batch, _ in requests], capacity=2, min_repeats=2)
+    assert action["evictions"] > 0 and action["hits_after_eviction"] > 0
+    assert backbone["evictions"] > 0 and backbone["hits_after_eviction"] > 0
+    for name, expected in (("action", action), ("backbone", backbone)):
+        info = fast.graph_cache_info()[name]
+        assert (info.captures, info.evictions, info.hits, info.failures) == (
+            expected["captures"],
+            expected["evictions"],
+            expected["hits"],
+            0,
+        ), name
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_tensor_graph_survives_the_cublas_workspace_release_of_an_eviction():
+    """Evicting a graph resets it, and CUDAGraph.reset() frees torch's cached cuBLAS
+    workspace of the capture stream; the graphs still cached must not be using it."""
+    device = torch.device("cuda")
+    gen = torch.Generator(device=device).manual_seed(0)
+    weight = (torch.randn(1536, 1536, generator=gen, device=device) / 40).bfloat16()
+    bias = torch.randn(1536, generator=gen, device=device).bfloat16()
+
+    def fn(x: torch.Tensor) -> tuple[torch.Tensor]:
+        for _ in range(4):
+            x = F.linear(x, weight, bias).relu() + x
+        return (x,)
+
+    runner = VLATensorGraphRunner("test", enabled=True, max_entries=2)
+    inputs = (torch.randn(128, 1536, generator=gen, device=device).bfloat16(),)
+    runner.run(fn, inputs)
+    # What an eviction's reset() and the next capture's empty_cache() do.
+    torch._C._cuda_clearCublasWorkspaces()
+    torch.cuda.empty_cache()
+    for _ in range(3):
+        inputs = (torch.randn(128, 1536, generator=gen, device=device).bfloat16(),)
+        (got,) = runner.run(fn, inputs)
+        torch.cuda.synchronize()
+        assert torch.equal(got, fn(*inputs)[0])
+    assert runner.cache_info().captures == 1
 
 
 def test_tier2_uniform_embodiment_gemm_is_close_and_only_for_uniform_batches():

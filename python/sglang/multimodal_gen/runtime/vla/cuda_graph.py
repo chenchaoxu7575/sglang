@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 import msgspec
 import torch
@@ -22,6 +23,24 @@ from sglang.srt.model_executor.runner_utils.pool import (
 )
 
 logger = init_logger(__name__)
+
+
+@contextmanager
+def _graph_pool_cublas_workspace() -> Iterator[None]:
+    """Make a capture allocate its cuBLAS workspace in the graph pool.
+
+    torch caches one cuBLAS workspace per (handle, stream) and a captured GEMM bakes
+    its address in. ``CUDAGraph.reset()`` frees the cached workspace of its capture
+    stream, so evicting one graph would free the workspace the other graphs captured
+    on that stream still use; the next capture's ``empty_cache`` then unmaps it.
+    Clearing the cache around the capture is what
+    ``torch._inductor.cudagraph_trees.clear_cublas_manager`` does.
+    """
+    torch._C._cuda_clearCublasWorkspaces()
+    try:
+        yield
+    finally:
+        torch._C._cuda_clearCublasWorkspaces()
 
 
 @dataclass(frozen=True)
@@ -259,6 +278,7 @@ class VLAPrefixGraphRunner:
 
         graph = torch.cuda.CUDAGraph()
         with (
+            _graph_pool_cublas_workspace(),
             device_module.graph(
                 cuda_graph=graph,
                 pool=self._graph_pool,
@@ -414,6 +434,7 @@ class VLADenoiseGraphRunner:
 
         graph = torch.cuda.CUDAGraph()
         with (
+            _graph_pool_cublas_workspace(),
             device_module.graph(
                 cuda_graph=graph,
                 pool=self._graph_pool,
@@ -546,8 +567,11 @@ class VLATensorGraphRunner:
             fn(*static_inputs)
         self._capture_stream.synchronize()
         graph = torch.cuda.CUDAGraph()
-        with device_module.graph(
-            cuda_graph=graph, pool=self._graph_pool, stream=self._capture_stream
+        with (
+            _graph_pool_cublas_workspace(),
+            device_module.graph(
+                cuda_graph=graph, pool=self._graph_pool, stream=self._capture_stream
+            ),
         ):
             static_outputs = tuple(fn(*static_inputs))
         self._capture_stream.synchronize()
