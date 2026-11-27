@@ -71,7 +71,8 @@ class GR00TN15PipelineConfig(PipelineConfig):
     backbone_cuda_graph_max_entries: int = 2
     backbone_cuda_graph_min_repeats: int = 2
     enable_action_cuda_graph: bool = True
-    action_cuda_graph_max_entries: int = 4
+    # One graph per (batch, SDE step, train/eval): 3 batch sizes x (4 SDE steps + eval).
+    action_cuda_graph_max_entries: int = 16
     # Tier-2 speedups: change bf16 rounding, so off for rollouts that must match
     # an HF actor bit for bit.
     enable_torch_compile: bool = False

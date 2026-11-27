@@ -69,7 +69,9 @@ class GR00TN15PerfConfig(msgspec.Struct, frozen=True, kw_only=True):
     # its Nth sighting; prompt-length mixes that do not repeat stay eager.
     backbone_cuda_graph_min_repeats: int = 2
     action_cuda_graph: bool = True
-    action_cuda_graph_max_entries: int = 4
+    # One graph per (batch, SDE step, train/eval): 3 batch sizes x (4 SDE steps + eval).
+    # Each holds its static inputs, about 78 MiB at batch 32 (vl_embs dominates).
+    action_cuda_graph_max_entries: int = 16
     # Tier 2.
     torch_compile: bool = False
     torch_compile_mode: str = "max-autotune-no-cudagraphs"
